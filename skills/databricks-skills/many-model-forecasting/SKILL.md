@@ -23,6 +23,7 @@ Use this skill when a user wants to:
 - Explore, clean, and prepare time series data for forecasting
 - Profile and classify time series for model selection
 - Evaluate and compare forecasting model results
+- Add their own (custom, in-house or existing) forecasting model to the comparison, without forking `mmf_sa` (Skill 8)
 
 ## Workflow Entry Point — Where to Start (READ FIRST)
 
@@ -57,6 +58,7 @@ The agent MUST verify these before starting any skill. If preconditions are miss
 | **4. execute-forecast** | `{use_case}_train_data` (or `_train_data_forecastable`), and an `active_models` selection from Skill 3 | `prediction_length`, `freq`, backtest setup, prediction intervals (yes/no, levels) |
 | **5. post-process** | `{use_case}_evaluation_output` and `{use_case}_scoring_output` from Skill 4 | none |
 | **6. hierarchical-reconciliation** *(optional)* | N × (`{use_case}_best_models`, `{use_case}_evaluation_output`) pairs — one per hierarchy level (from Skills 4–5) — plus a user-provided membership table (adjacency list Delta table) | Only run if the use case has a hierarchy; see README for the multi-level workflow |
+| **8. plug-custom-model** *(optional)* | `{use_case}_train_data` from Skill 1; the model's source code | `prediction_length`, `freq`, `backtest_length`, `stride` — equal to Skill 4's (derived from `{use_case}_evaluation_output` when Skill 4 ran) |
 
 If `{use_case}_train_data` does not exist, the agent **cannot** start Skill 2, 3, 4, or 5 — it must go back to Skill 1.
 
@@ -220,6 +222,14 @@ Applies hierarchical reconciliation to make forecasts coherent across all levels
 
 See: [6-hierarchical-reconciliation.md](6-hierarchical-reconciliation.md)
 
+### Skill 8: Plug in a Custom Model (`/plug-custom-model`) *(optional)*
+
+Adds a user-provided forecasting model to the run **without forking `mmf_sa`**: the model lives in its own package, is registered through `run_forecast(conf={"models": ...})`, and runs as one more job writing to `{use_case}_evaluation_output` / `{use_case}_scoring_output` with Skill 4's horizon and backtest windows. Skill 5 then compares and selects across built-in and custom models unchanged. Covers model classification, the data contract (including model-private, horizon-indexed inputs `<name>__LAG<k>`), the adapter contract, same-information baselines, contract tests (leakage, fresh-process reload of the logged model) and row checks after the run.
+
+**STOP gates:** model classification, data contract, baselines, job submission.
+
+See: [8-plug-custom-model.md](8-plug-custom-model.md)
+
 ## Available Models
 
 | Category | Models | Compute |
@@ -258,6 +268,12 @@ See [3-provision-forecasting-resources.md](3-provision-forecasting-resources.md)
 
 ### Reconciliation notebooks
 - [mmf_reconciliation_notebook_template.ipynb](mmf_reconciliation_notebook_template.ipynb) — Hierarchical reconciliation (Skill 6): installs `mmf_sa[hierarchical]`, calls `run_reconciliation_multilevel()` with the levels list and membership table, and displays a coherence summary
+
+### Custom model (Skill 8)
+- [mmf_custom_model_notebook_template.ipynb](mmf_custom_model_notebook_template.ipynb) — Runs the user's model(s) through `run_forecast(conf={"models": ...})` on the same tables and windows as Skill 4, on the single-node CPU cluster, then checks that every custom entry wrote rows
+- [mmf_custom_model_pipeline_template.py](mmf_custom_model_pipeline_template.py) — Adapter template: a runnable `ForecastingRegressor` subclass (direct multi-horizon gradient boosting) with the full predict / forecast / backtest / MLflow pyfunc plumbing; replace the `# CUSTOMIZE` parts
+- [mmf_custom_model_conf_template.yaml](mmf_custom_model_conf_template.yaml) — The model entry merged into MMF's registry (`module`, `model_class`, `model_type`, model-level keys)
+- [mmf_custom_model_tests_template.py](mmf_custom_model_tests_template.py) — Spark-free contract tests: registry, shapes, leakage, backtest, scoring, fresh-process reload of the logged model
 
 ### Reproducibility notebooks (generated after interactive sessions)
 - [mmf_prep_notebook_template.ipynb](mmf_prep_notebook_template.ipynb) — Data preparation replay (Skill 1): records all interactive decisions (table selection, column mapping, covariates, scoring data, categorical encoding, per-series imputation, anomaly capping) and re-creates `{use_case}_train_data`, `{use_case}_scoring_data`, `{use_case}_label_encoding` and `{use_case}_cleaning_report`

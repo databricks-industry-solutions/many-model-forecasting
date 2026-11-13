@@ -55,6 +55,7 @@ All generated assets are prefixed with a user-provided **use case name** (e.g., 
 | 3     | `/provision-forecasting-resources` | Ask user which models and clusters, configure CPU (16 vCPU default, 32 vCPU option); serverless GPU (recommended) or classic GPU per GPU class; size separate NF cluster if needed |
 | 4     | `/execute-mmf-forecast`            | Generate orchestrator + run notebooks, create one job per model class (+ NF jobs), run in parallel                                                     |
 | 5     | `/post-process-and-evaluate`       | Best-model selection, WAPE/sMAPE metrics, merge NF results, evaluation summary with `forecast_source`                                                  |
+| 8     | `/plug-custom-model`               | **(Optional)** Add your own model to the comparison without forking `mmf_sa`: adapter package, contract tests, one more job on the same tables and windows; Skill 5 then includes it |
 
 
 ### Non-Forecastable Series Handling
@@ -110,7 +111,12 @@ The expected layout, where `{user}` is your Databricks user folder name (typical
             ├── mmf_profiling_notebook_template.ipynb
             ├── mmf_prep_notebook_template.ipynb
             ├── mmf_post_process_notebook_template.ipynb
-            └── mmf_reconciliation_notebook_template.ipynb
+            ├── mmf_reconciliation_notebook_template.ipynb
+            ├── 8-plug-custom-model.md
+            ├── mmf_custom_model_notebook_template.ipynb
+            ├── mmf_custom_model_pipeline_template.py
+            ├── mmf_custom_model_conf_template.yaml
+            └── mmf_custom_model_tests_template.py
 ```
 
 There are two files / folders to upload:
@@ -202,7 +208,12 @@ your-project/
     ├── mmf_profiling_notebook_template.ipynb
     ├── mmf_prep_notebook_template.ipynb
     ├── mmf_post_process_notebook_template.ipynb
-    └── mmf_reconciliation_notebook_template.ipynb
+    ├── mmf_reconciliation_notebook_template.ipynb
+    ├── 8-plug-custom-model.md
+    ├── mmf_custom_model_notebook_template.ipynb
+    ├── mmf_custom_model_pipeline_template.py
+    ├── mmf_custom_model_conf_template.yaml
+    └── mmf_custom_model_tests_template.py
 ```
 
 Re-running the installer is safe — it updates existing configurations without duplication.

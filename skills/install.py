@@ -42,6 +42,11 @@ SKILL_FILE_DESCRIPTIONS = {
     "mmf_prep_notebook_template.ipynb": "data prep reproducibility notebook (generated after Skill 1)",
     "mmf_post_process_notebook_template.ipynb": "post-processing reproducibility notebook (generated after Skill 5)",
     "mmf_reconciliation_notebook_template.ipynb": "hierarchical reconciliation notebook (Skill 6)",
+    "8-plug-custom-model.md": "plug in a custom model without forking mmf_sa (optional)",
+    "mmf_custom_model_notebook_template.ipynb": "custom model run notebook (Skill 8)",
+    "mmf_custom_model_pipeline_template.py": "custom model adapter template (Skill 8)",
+    "mmf_custom_model_conf_template.yaml": "custom model registry entry template (Skill 8)",
+    "mmf_custom_model_tests_template.py": "custom model contract tests template (Skill 8)",
 }
 SKILL_FILES = list(SKILL_FILE_DESCRIPTIONS)
 MARKER = "<!-- mmf-dev-kit:skills -->"
