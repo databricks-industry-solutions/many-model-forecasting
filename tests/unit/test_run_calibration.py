@@ -3,15 +3,12 @@
 Tests cover:
 - calibrate_model: the default series target over one pool, the series_scale option (each series' scale shrunk
   toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
-  (method_by_model), agreement with the lower-level functions, clipping, and leave-one-window-out metrics
-- calibrate_model on the golden M5 sample with the former default settings (the research notebook's)
+  (method_by_model), clipping, and leave-one-window-out metrics
 - backtest_cubes: window alignment, dropped series, native bands and their fallbacks
 - Group labels, scale fallback, and the calibration_output / metric row builders
 - Unsupported settings
 - pool_horizon "auto": pools a series' horizon steps below the windows the widest level needs (39 at 95%)
 """
-import pathlib
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -19,14 +16,12 @@ from omegaconf import OmegaConf
 
 from mmf_sa.intervals.calibration_config import check_supported, resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
-    calibrate_model, cqr_corrections, finalize_bounds, fit_plan, interval_metrics, residual_bounds, residual_quantiles,
-    windows_for_finite_bounds, wis_from_metrics,
+    calibrate_model, finalize_bounds, fit_plan, interval_metrics, residual_bounds, windows_for_finite_bounds,
+    wis_from_metrics,
 )
 from mmf_sa.intervals.features import backtest_cubes, classify_series, group_columns, group_labels, positive_sigma
 from mmf_sa.intervals.calibration_scoring import calibration_rows, metric_rows
 from mmf_sa.exceptions import ConfigurationError
-
-GOLDEN = pathlib.Path(__file__).parent / "data" / "calibration_golden.npz"
 
 
 def _pi(**overrides):
@@ -39,10 +34,15 @@ def _pi(**overrides):
     return resolve_prediction_intervals_conf(base)
 
 
+def _marginal(scores, level):
+    """One pool's conformal quantiles per step of residual scores (y = scores, yhat = 0, sigma = 1), (N, H)."""
+    r = calibrate_model(scores, np.zeros_like(scores), np.ones(len(scores)), _pi(coverage={"target": "marginal"}))
+    return r[level]["q_lo"], r[level]["q_hi"]
+
+
 # The settings of the calibration before marginal pooling became the default: ABC x XYZ groups, tail quantiles shrunk
-# toward the group's. The golden tests check them against the research notebook.
+# toward the group's. The golden tests of test_calibration.py check them against the research notebook.
 FORMER = {"cqr_pool": "group", "coverage": {"target": "series", "group_col": "auto"}}
-SERIES = {"coverage": {"target": "series", "group_col": "auto"}}
 
 
 @pytest.fixture(scope="module")
@@ -62,10 +62,6 @@ def test_default_conformal_shrinks_each_series_tails_toward_one_pool(cubes):
     res = calibrate_model(y, yhat, sigma, _pi(), labels=labels, clip_lower=0.0)
     r = res[80]
     assert (r["method"], r["score"], r["target"]) == ("conformal", "signed_normalized", "series")
-    q_lo, q_hi, _ = residual_quantiles((y - yhat) / sigma[:, None, None], 80, "series", None, shrinkage_kappa=10,
-                                       min_scores_per_group=1)
-    np.testing.assert_array_equal(r["q_lo"], q_lo)
-    np.testing.assert_array_equal(r["q_hi"], q_hi)
     assert r["shrinkage_weight"] == pytest.approx(4 / 14)
     # The labels are not used without group_col: one pool.
     np.testing.assert_array_equal(calibrate_model(y, yhat, sigma, _pi(), labels=None, clip_lower=0.0)[80]["q_hi"],
@@ -81,7 +77,7 @@ def test_series_scale_shrinks_each_series_scale_toward_one_pool(cubes):
     e = (y - yhat) / sigma[:, None, None]
     d_i, d = np.abs(e).reshape(30, -1).mean(axis=1), np.abs(e).mean()
     c = (20 * d_i + 10 * d) / (30 * d)
-    q_lo, q_hi, _ = residual_quantiles(e / c[:, None, None], 80, "marginal")
+    q_lo, q_hi = _marginal(e / c[:, None, None], 80)
     np.testing.assert_allclose(r["q_lo"], q_lo * c[:, None], rtol=1e-12)
     np.testing.assert_allclose(r["q_hi"], q_hi * c[:, None], rtol=1e-12)
     assert r["shrinkage_weight"] == pytest.approx(20 / 30)
@@ -98,7 +94,7 @@ def test_series_scale_per_group_and_steps_pooled_when_a_pool_is_too_small(cubes)
         c = (20 * d_i + 10 * d) / (30 * d)
         scaled = sub / c[:, None, None]
         # 95% needs 39 scores per step: A has 10 x 4 = 40 per step, B 80, so both keep their step profile at 95%.
-        q_lo, q_hi, _ = residual_quantiles(scaled, 95, "marginal")
+        q_lo, q_hi = _marginal(scaled, 95)
         np.testing.assert_allclose(res[95]["q_hi"][rows], q_hi * c[:, None], rtol=1e-12, err_msg=g)
     # With 3 windows, A has 30 scores per step: too few at 95%, so it uses its quantiles over all 5 steps.
     res3 = calibrate_model(y[:, :3], yhat[:, :3], sigma, _pi(coverage=scale, levels=[95]), labels=labels,
@@ -107,31 +103,12 @@ def test_series_scale_per_group_and_steps_pooled_when_a_pool_is_too_small(cubes)
     assert np.isfinite(q).all() and np.allclose(q / q[:, :1], 1.0)  # no step profile: the same quantile per step
 
 
-def test_former_series_target_matches_residual_quantiles(cubes):
-    y, yhat, sigma, labels, _ = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(**SERIES), labels=labels, clip_lower=0.0)
-    assert set(res) == {80, 95}
-    q_lo, q_hi, inf = residual_quantiles((y - yhat) / sigma[:, None, None], 80, "series", labels,
-                                             shrinkage_kappa=10, min_scores_per_group=1)
-    r = res[80]
-    assert (r["method"], r["score"], r["target"]) == ("conformal", "signed_normalized", "series")
-    np.testing.assert_array_equal(r["q_lo"], q_lo)
-    np.testing.assert_array_equal(r["q_hi"], q_hi)
-    assert r["shrinkage_weight"] == pytest.approx(4 / 14)
-    assert r["native_metrics"] == {}
-
-
 @pytest.mark.parametrize("overrides, pool", [({}, "marginal"), (FORMER, "group")])
 def test_auto_uses_cqr_with_native_bands(cubes, overrides, pool):
     y, yhat, sigma, labels, native = cubes
     res = calibrate_model(y, yhat, sigma, _pi(**overrides), labels=labels, native=native, clip_lower=0.0)
     r = res[95]
     assert (r["method"], r["score"], r["target"]) == ("cqr", "asymmetric", pool)
-    lo, hi = np.maximum(native[95][0], 0.0), native[95][1]
-    q_lo, q_hi, _ = cqr_corrections(y, yhat, lo, hi, sigma, 95, pool=pool, labels=labels,
-                                        min_scores_per_group=1)
-    np.testing.assert_array_equal(r["q_lo"], q_lo)
-    np.testing.assert_array_equal(r["q_hi"], q_hi)
     assert r["shrinkage_weight"] is None
     assert set(r["native_metrics"]) == {"coverage", "miss_lo", "miss_hi", "msis", "width"}
 
@@ -203,8 +180,9 @@ def test_leave_one_window_out_metrics(cubes):
     m = res[80]["metrics"]
     assert m["coverage"].shape == (30, 4)
     # Window 2 is scored with quantiles calibrated on windows 0, 1 and 3 only.
-    scores = (y - yhat) / sigma[:, None, None]
-    q_lo, q_hi, _ = residual_quantiles(scores[:, [0, 1, 3]], 80, "group", labels, min_scores_per_group=1)
+    rest = [0, 1, 3]
+    fold = calibrate_model(y[:, rest], yhat[:, rest], sigma, pi, labels=labels, clip_lower=0.0)[80]
+    q_lo, q_hi = fold["q_lo"], fold["q_hi"]
     lo, hi = finalize_bounds(*residual_bounds(yhat[:, 2:3], sigma, q_lo, q_hi), 0.0)
     expected = interval_metrics(y[:, 2:3], lo, hi, sigma, 80)
     for k in expected:
@@ -220,7 +198,8 @@ def test_single_window_has_no_metrics(cubes):
 def test_signed_score_is_unscaled(cubes):
     y, yhat, sigma, labels, _ = cubes
     res = calibrate_model(y, yhat, sigma, _pi(score="signed", coverage={"target": "marginal"}))
-    q_lo, q_hi, _ = residual_quantiles(y - yhat, 80, "marginal")
+    # Signed scores are y - yhat, whatever sigma: as normalized scores with sigma = 1.
+    _, q_hi = _marginal(y - yhat, 80)
     np.testing.assert_array_equal(res[80]["q_hi"], q_hi)
 
 
@@ -272,25 +251,6 @@ def test_pooling_names_map_to_the_internal_settings(overrides, cqr_pool, group_c
     pi = OmegaConf.to_container(resolve_prediction_intervals_conf(overrides))
     assert (pi["cqr_pool"], pi["coverage"]["group_col"]) == (cqr_pool, group_col)
     assert "pool" not in pi and "group_col" not in pi
-
-
-def test_golden_former_default_settings_reproduce_notebook():
-    """The former default settings (auto -> CQR asymmetric, adaptive split, ABC x XYZ pool) on AutoETS, W=12."""
-    g = np.load(GOLDEN)
-    sigma, labels = g["sigma"], g["abc_xyz"].astype(object)
-    yhat = np.nan_to_num(np.maximum(g["AutoETS_cal"], 0.0))
-    native = {}
-    for lv in (80, 95):
-        lo, hi = g[f"AutoETS_lo_{lv}_cal"], g[f"AutoETS_hi_{lv}_cal"]
-        native[lv] = (np.where(np.isfinite(lo), lo, yhat), np.where(np.isfinite(hi), hi, yhat))
-    res = calibrate_model(g["Y_cal"], yhat, sigma, _pi(**FORMER), labels=labels, native=native, clip_lower=0.0)
-    for lv in (80, 95):
-        q_lo, q_hi, _ = cqr_corrections(g["Y_cal"], yhat, np.maximum(native[lv][0], 0.0), native[lv][1],
-                                            sigma, lv, pool="group", labels=labels, min_scores_per_group=1)
-        np.testing.assert_allclose(res[lv]["q_lo"], q_lo, atol=1e-12)
-        np.testing.assert_allclose(res[lv]["q_hi"], q_hi, atol=1e-12)
-        # Out-of-sample coverage is near nominal even on 30 series.
-        assert abs(res[lv]["metrics"]["coverage"].mean() - lv / 100) < 0.08
 
 
 def _eval_rows():

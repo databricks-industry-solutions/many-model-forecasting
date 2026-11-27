@@ -3,10 +3,11 @@
 Tests cover:
 - Finite-sample conformal ranks and infinite-bound flags
 - Group merging, shrinkage limits, horizon pooling, clipping and uncrossing
-- Golden tests against the reference experiment notebook that chose the defaults,
+- Rejection of unknown CQR settings
+- Golden tests of calibrate_model against the reference experiment notebook that chose the defaults,
   on a 30-series M5 sample:
   features and classes, residual conformal (marginal, group, series shrinkage),
-  native bands and every CQR variant. The fixture is built by
+  native bands and every CQR variant MMF accepts. The fixture is built by
   tests/unit/data/make_calibration_golden.py.
 """
 import json
@@ -16,15 +17,29 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mmf_sa.intervals.calibration_config import resolve_clip_lower
+from mmf_sa.exceptions import ConfigurationError
+from mmf_sa.intervals.calibration_config import resolve_clip_lower, resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
-    OTHER_GROUP, conformal_rank, cqr_bounds, cqr_corrections, finalize_bounds, interval_metrics, merge_small_groups,
-    residual_bounds, residual_quantiles, scaled_absolute_error, wis_from_metrics,
+    OTHER_GROUP, calibrate_model, conformal_rank, cqr_bounds, finalize_bounds, interval_metrics, merge_small_groups,
+    residual_bounds, scaled_absolute_error, wis_from_metrics,
 )
 from mmf_sa.intervals.features import classify_series, series_features
 
 GOLDEN = pathlib.Path(__file__).parent / "data" / "calibration_golden.npz"
 TOL = 1e-9
+
+
+def _pi(method="conformal", **coverage):
+    """A resolved block with min_scores_per_group 1 (no group is merged) and the given coverage settings."""
+    return resolve_prediction_intervals_conf(
+        {"enabled": True, "method": method, "coverage": {"min_scores_per_group": 1, **coverage}})
+
+
+def _fit(scores, level, labels=None, **coverage):
+    """calibrate_model on residual scores (y = scores, yhat = 0, sigma = 1): q_lo, q_hi and infinite."""
+    n = len(scores)
+    r = calibrate_model(scores, np.zeros_like(scores), np.ones(n), _pi(**coverage), labels=labels)[level]
+    return r["q_lo"], r["q_hi"], r["infinite"]
 
 
 # --- Ranks and small helpers -----------------------------------------------------------
@@ -57,24 +72,22 @@ def scores():
 
 
 def test_series_shrinkage_limits(scores):
-    labels = np.array(["g1"] * 20 + ["g2"] * 20)
-    g_lo, g_hi, _ = residual_quantiles(scores, 80, "group", labels, min_scores_per_group=1)
+    labels = np.array(["g1"] * 20 + ["g2"] * 20, dtype=object)
+    g_lo, g_hi, _ = _fit(scores, 80, labels, target="group", group_col="auto")
     # kappa -> infinity: lambda -> 0, the series target falls back to its group.
-    s_lo, s_hi, _ = residual_quantiles(scores, 80, "series", labels, shrinkage_kappa=1e12,
-                                           min_scores_per_group=1)
+    s_lo, s_hi, _ = _fit(scores, 80, labels, target="series", group_col="auto", shrinkage_kappa=1e12)
     np.testing.assert_allclose(s_lo, g_lo, atol=1e-9)
     np.testing.assert_allclose(s_hi, g_hi, atol=1e-9)
     # Without horizon pooling, the per-series quantiles come from the W windows of each step.
-    p_lo, p_hi, inf = residual_quantiles(scores, 80, "series", labels, shrinkage_kappa=10,
-                                             min_scores_per_group=1, pool_horizon=False)
+    p_lo, p_hi, inf = _fit(scores, 80, labels, target="series", group_col="auto", pool_horizon=False)
     assert p_lo.shape == p_hi.shape == (40, 5)
     assert (p_lo <= p_hi).all()
     assert inf.all()  # 6 windows are not enough for a finite 80% per-series bound
 
 
 def test_marginal_equals_group_with_one_label(scores):
-    m = residual_quantiles(scores, 95, "marginal")
-    g = residual_quantiles(scores, 95, "group", np.array(["x"] * 40))
+    m = _fit(scores, 95, target="marginal")
+    g = _fit(scores, 95, np.array(["x"] * 40, dtype=object), target="group", group_col="auto")
     for a, b in zip(m, g):
         np.testing.assert_array_equal(a, b)
 
@@ -82,18 +95,13 @@ def test_marginal_equals_group_with_one_label(scores):
 def test_rejects_non_finite_scores(scores):
     scores[0, 0, 0] = np.nan
     with pytest.raises(ValueError, match="non-finite"):
-        residual_quantiles(scores, 80, "marginal")
+        _fit(scores, 80, target="marginal")
 
 
-def test_cqr_rejects_unknown_options(scores):
-    y = np.abs(scores)
-    sigma = np.ones(40)
-    with pytest.raises(ValueError, match="score"):
-        cqr_corrections(y, y, y, y, sigma, 80, score="abs", pool="marginal")
-    with pytest.raises(ValueError, match="pool"):
-        cqr_corrections(y, y, y, y, sigma, 80, pool="store")
-    with pytest.raises(ValueError, match="tail split"):
-        cqr_corrections(y, y, y, y, sigma, 80, tail_split="upper", pool="marginal")
+@pytest.mark.parametrize("key, value", [("cqr_score", "abs"), ("cqr_pool", "store"), ("cqr_tail_split", "upper")])
+def test_cqr_rejects_unknown_options(key, value):
+    with pytest.raises(ConfigurationError, match=key):
+        resolve_prediction_intervals_conf({"enabled": True, key: value})
 
 
 def test_resolve_clip_lower():
@@ -190,7 +198,7 @@ def test_golden_residual_conformal(golden, model, W, level):
     sigma = golden["sigma"]
     yhat_cal = np.nan_to_num(np.maximum(golden[f"{model}_cal"], 0.0))[:, -W:, :]
     yhat_test = np.nan_to_num(np.maximum(golden[f"{model}_test"], 0.0))
-    scores = (golden["Y_cal"][:, -W:, :] - yhat_cal) / sigma[:, None, None]
+    y_cal = golden["Y_cal"][:, -W:, :]
 
     methods = {"marginal": ("marginal", None, None)}
     for col in ("sb", "abc", "abc_xyz"):
@@ -201,9 +209,9 @@ def test_golden_residual_conformal(golden, model, W, level):
         methods[sb_name] = ("series", golden["sb"], kappa)
 
     for name, (target, labels, kappa) in methods.items():
-        q_lo, q_hi, _ = residual_quantiles(scores, level, target, labels, shrinkage_kappa=kappa or 10,
-                                               min_scores_per_group=1)
-        lo, hi = residual_bounds(yhat_test, sigma, q_lo, q_hi)
+        pi = _pi(target=target, group_col=None if labels is None else "auto", shrinkage_kappa=kappa or 10)
+        r = calibrate_model(y_cal, yhat_cal, sigma, pi, labels=labels)[level]
+        lo, hi = residual_bounds(yhat_test, sigma, r["q_lo"], r["q_hi"])
         # The notebook clipped lo at 0 without uncrossing residual bounds.
         _check(golden, (name, model, W, level), golden["Y_test"], np.maximum(lo, 0.0), hi)
 
@@ -228,6 +236,8 @@ CQR_VARIANTS = {
     "cqr_scaled": ("scaled", "adaptive"),
 }
 CQR_POOLS = {"marginal": ("marginal", None), "abc_xyz": ("group", None), "series_abc_xyz_k10": ("series", 10)}
+# calibration_config rejects the scaled score with a per-series pool (near-zero native half-widths blow it up).
+CQR_REJECTED = {"cqr_scaled:series_abc_xyz_k10"}
 
 
 @pytest.mark.parametrize("W", [3, 12])
@@ -236,19 +246,25 @@ def test_golden_cqr(golden, W, level):
     sigma = golden["sigma"]
     yhat_cal = np.nan_to_num(np.maximum(golden["AutoETS_cal"], 0.0))
     yhat_test = np.maximum(golden["AutoETS_test"], 0.0)
-    # Bands are clipped at 0 in calibration and test alike, as the forecast bands will be.
-    lo_c = np.maximum(_native(golden, "lo", level, "cal", yhat_cal), 0.0)[:, -W:, :]
-    hi_c = _native(golden, "hi", level, "cal", yhat_cal)[:, -W:, :]
+    # Bands are clipped at 0 in calibration (clip_lower) and test alike, as the forecast bands will be.
+    native = {lv: tuple(_native(golden, side, lv, "cal", yhat_cal)[:, -W:, :] for side in ("lo", "hi"))
+              for lv in (80, 95)}
     lo_t = np.maximum(_native(golden, "lo", level, "test", yhat_test), 0.0)
     hi_t = _native(golden, "hi", level, "test", yhat_test)
-    y_c = golden["Y_cal"][:, -W:, :]
+    labels = golden["abc_xyz"].astype(object)
 
     for variant, (score, tail_split) in CQR_VARIANTS.items():
         for pool_name, (pool, kappa) in CQR_POOLS.items():
-            q_lo, q_hi, _ = cqr_corrections(
-                y_c, yhat_cal[:, -W:, :], lo_c, hi_c, sigma, level, score=score, tail_split=tail_split,
-                pool=pool, labels=golden["abc_xyz"], shrinkage_kappa=kappa or 10, min_scores_per_group=1)
-            lo, hi = cqr_bounds(yhat_test, lo_t, hi_t, sigma, q_lo, q_hi, score)
+            if f"{variant}:{pool_name}" in CQR_REJECTED:
+                continue
+            pi = resolve_prediction_intervals_conf({
+                "enabled": True, "method": "cqr", "cqr_score": score, "cqr_tail_split": tail_split, "cqr_pool": pool,
+                "coverage": {"min_scores_per_group": 1, "shrinkage_kappa": kappa or 10,
+                             "group_col": None if pool == "marginal" else "auto"}})
+            r = calibrate_model(golden["Y_cal"][:, -W:, :], yhat_cal[:, -W:, :], sigma, pi, labels=labels,
+                                native=native, clip_lower=0.0)[level]
+            assert r["method"] == "cqr"
+            lo, hi = cqr_bounds(yhat_test, lo_t, hi_t, sigma, r["q_lo"], r["q_hi"], score)
             lo, hi = finalize_bounds(lo, hi, 0.0)
             _check(golden, (f"{variant}:{pool_name}", "AutoETS", W, level), golden["Y_test"], lo, hi)
 
@@ -258,10 +274,11 @@ def test_golden_covers_all_expected_rows(golden):
     residual = {"marginal", "group:sb", "group:abc", "group:abc_xyz", "series_shrink_nW"}
     residual |= {f"series_shrink_nW:{g}:k{k}" for g in ("sb", "abc_xyz") for k in (5, 10, 20, 40)} - {
         "series_shrink_nW:sb:k20"}
-    cqr = {f"{v}:{p}" for v in CQR_VARIANTS for p in CQR_POOLS}
+    cqr = {f"{v}:{p}" for v in CQR_VARIANTS for p in CQR_POOLS} - CQR_REJECTED
     methods = {k[0] for k in golden["expected"]}
     assert residual | cqr | {"baseline:native"} <= methods
-    # Not implemented in MMF: business-column groupings, the W*H shrinkage variant, product baselines.
+    # Not implemented in MMF: business-column groupings, the W*H shrinkage variant, product baselines, and the
+    # combination calibration_config rejects.
     assert methods - residual - cqr - {"baseline:native"} == {
         "group:err_tier", "group:category", "group:store", "group:sb_x_category", "series_shrink_nWH",
-        "baseline:nixtla_series_step", "baseline:autogluon_series_pooled"}
+        "baseline:nixtla_series_step", "baseline:autogluon_series_pooled"} | CQR_REJECTED
