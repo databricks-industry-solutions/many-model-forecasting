@@ -346,7 +346,7 @@ def test_fallback_corrections_in_spark_match_the_pandas_reference(spark_session)
     The Spark fallback of calibrate_intervals equals the pandas reference (apply_calibration's), on 4 series (even
     medians) and two levels: method ties at 80 go to the smallest value, and the 95 mode is the majority, not the first.
     """
-    from mmf_sa.intervals.calibration_scoring import _corrections
+    from .calibration_reference import _corrections
     rng = np.random.default_rng(5)
     methods = {80.0: ["cqr", "conformal", "cqr", "conformal"], 95.0: ["cqr", "cqr", "conformal", "cqr"]}
     scores = {80.0: ["signed", "signed_normalized", "signed_normalized", "signed"], 95.0: ["signed"] * 4}

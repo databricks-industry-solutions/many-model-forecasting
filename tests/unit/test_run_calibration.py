@@ -16,12 +16,14 @@ from omegaconf import OmegaConf
 
 from mmf_sa.intervals.calibration_config import check_supported, resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
-    calibrate_model, finalize_bounds, fit_plan, interval_metrics, residual_bounds, windows_for_finite_bounds,
-    wis_from_metrics,
+    finalize_bounds, fit_plan, interval_metrics, residual_bounds, windows_for_finite_bounds, wis_from_metrics,
 )
-from mmf_sa.intervals.features import backtest_cubes, classify_series, group_columns, group_labels, positive_sigma
-from mmf_sa.intervals.calibration_scoring import calibration_rows, metric_rows
+from mmf_sa.intervals.features import group_columns
 from mmf_sa.exceptions import ConfigurationError
+
+from .calibration_reference import (
+    backtest_cubes, calibrate_model, calibration_rows, classify_series, group_labels, metric_rows, positive_sigma,
+)
 
 
 def _pi(**overrides):

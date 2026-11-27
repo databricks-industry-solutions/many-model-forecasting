@@ -1,8 +1,8 @@
 """Conformal and CQR calibration of the prediction intervals, as pure numpy/pandas functions.
 
 Backtest values are cubes of shape (N series, W windows, H steps). Interval levels are central levels in percent
-(80 means the 10%-90% interval). This is the reference implementation: calibrate_model is the numpy counterpart of the
-distributed calibration in intervals.spark, which shares fit_from_statistics with it.
+(80 means the 10%-90% interval). This is the math of the distributed calibration (intervals.spark), which runs it
+in pandas UDFs, shared with its numpy reference (calibrate_model in tests/unit/calibration_reference.py).
 
 The math was ported from the experiment that chose the defaults.
 """
@@ -82,28 +82,6 @@ def upper_quantile(scores: np.ndarray, q: float):
     return np.sort(scores, axis=0)[k - 1], inf
 
 
-def merge_small_groups(labels, n_windows: int, min_scores_per_group: int) -> np.ndarray:
-    """
-    Merges groups with fewer than min_scores_per_group scores per step into one OTHER_GROUP pool.
-    A group of m series contributes m * n_windows scores per step.
-    """
-    labels = pd.Series(np.asarray(labels, dtype=object))
-    sizes = labels.map(labels.value_counts())
-    return labels.where(sizes * n_windows >= min_scores_per_group, OTHER_GROUP).to_numpy()
-
-
-def _check_cube(name: str, cube: np.ndarray) -> None:
-    if cube.ndim != 3:
-        raise ValueError(f"{name} must have shape (series, windows, steps), got {cube.shape}")
-    if not np.isfinite(cube).all():
-        raise ValueError(f"{name} contains non-finite values")
-
-
-def pool_mean_abs(e: np.ndarray, pools: np.ndarray) -> dict:
-    """Mean absolute residual score of each pool, over its series' scores (N, W, H)."""
-    return {p: float(np.abs(e[pools == p]).mean()) for p in pd.unique(pools)}
-
-
 def series_scale_factors(e: np.ndarray, pools: np.ndarray, mean_abs: dict, kappa: float) -> np.ndarray:
     """
     Scale factor of each series for the series_scale target: its mean absolute residual score d_i, shrunk toward
@@ -136,20 +114,6 @@ def shrinkage_weight(plan: dict, w: int, h: int):
     if plan["target"] == SERIES_SCALE:
         return (w * h) / (w * h + plan["kappa"])
     return w / (w + plan["kappa"])
-
-
-def series_scale_inputs(plan: dict, cubes: dict, pools: np.ndarray):
-    """
-    The scaled scores es = e / c_i of the series_scale target, added to the cubes, and the pool statistics of the
-    pools' mean absolute score ({(pool, 0, MEAN_ABS_REQUEST): (value, False)}). The Spark path computes the same in
-    SQL. Returns (cubes, {}) unchanged for other plans.
-    """
-    if plan["kind"] != "conformal" or plan["target"] != SERIES_SCALE:
-        return cubes, {}
-    mean_abs = pool_mean_abs(cubes["e"], pools)
-    c = series_scale_factors(cubes["e"], pools, mean_abs, plan["kappa"])
-    return {**cubes, "es": cubes["e"] / c[:, None, None]}, {(p, 0, MEAN_ABS_REQUEST): (v, False)
-                                                             for p, v in mean_abs.items()}
 
 
 def native_half_width(lo: np.ndarray, hi: np.ndarray, sigma: np.ndarray) -> np.ndarray:
@@ -240,16 +204,6 @@ def wis_from_metrics(scaled_ae: np.ndarray, msis_by_level: dict, levels) -> np.n
     return total / d
 
 
-def _native_band(native, level, n, w, h):
-    band = (native or {}).get(level)
-    if band is None:
-        return None
-    lo, hi = band
-    if lo.shape != (n, w, h) or hi.shape != (n, w, h):
-        raise ValueError(f"native band at level {level} must have shape {(n, w, h)}")
-    return lo, hi
-
-
 def fit_plan(pi_conf, has_band: bool, model: Optional[str] = None) -> dict:
     """
     How one model is calibrated at every level: the method, score, pool and settings.
@@ -299,13 +253,6 @@ def score_cubes(plan: dict, y, yhat, sigma, band=None) -> dict:
     return {"slo": (lo - y) / s3, "shi": (y - hi) / s3}
 
 
-def pools_for(plan: dict, labels, n_series: int, n_windows: int) -> np.ndarray:
-    """Pool of each series for a plan: one marginal pool, or its group label merged for n_windows windows."""
-    if plan["target"] in ("marginal", "native") or labels is None or not plan.get("grouped", True):
-        return np.full(n_series, MARGINAL_POOL, dtype=object)
-    return merge_small_groups(labels, n_windows, plan["min_scores_per_group"])
-
-
 def stat_requests(plan: dict, level: float, phase: str = "main", m_lo: float = None) -> list:
     """
     Pool order statistics a plan needs at a level: (score, q, upper, steps_pooled) tuples.
@@ -345,34 +292,6 @@ def adaptive_upper_level(level: float, m_lo: float) -> float:
     """Upper-tail quantile level of the adaptive CQR split, from the lower tail's realised miss rate m_lo."""
     a = 1 - level / 100
     return min(1 - a + m_lo, 1 - a / 2)
-
-
-def numpy_pool_statistics(cubes: dict, pools: np.ndarray, requests: list) -> dict:
-    """
-    Pool order statistics: {(pool, step, request): (value, infinite)}, step 0 for steps-pooled requests.
-    The reference of the Spark path (intervals.spark.pool_statistics).
-    """
-    out = {}
-    for p in pd.unique(pools):
-        m = pools == p
-        for req in requests:
-            score, q, upper, pooled = req
-            sub = cubes[score][m]
-            if pooled:
-                value, inf = upper_quantile(sub.reshape(-1), q) if upper else _lower_quantile(sub.reshape(-1), q)
-                out[(p, 0, req)] = (float(value), inf)
-            else:
-                h = sub.shape[2]
-                values, inf = (upper_quantile(sub.reshape(-1, h), q) if upper
-                               else _lower_quantile(sub.reshape(-1, h), q))
-                for step in range(h):
-                    out[(p, step + 1, req)] = (float(values[step]), inf)
-    return out
-
-
-def _lower_quantile(scores: np.ndarray, q: float):
-    k, inf = conformal_rank(scores.shape[0], q, upper=False)
-    return np.sort(scores, axis=0)[k - 1], inf
 
 
 def _lookup(stats: dict, pools: np.ndarray, req: tuple, h: int):
@@ -486,97 +405,3 @@ def window_bounds(plan, yhat, band, sigma, q_lo, q_hi):
         return cqr_bounds(yhat, band[0], band[1], sigma, q_lo, q_hi, plan["score"])
     scale = sigma if plan["score"] == "signed_normalized" else np.ones_like(sigma)
     return residual_bounds(yhat, scale, q_lo, q_hi)
-
-
-def calibrate_model(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lower=None, model=None):
-    """
-    Calibrates one model's prediction intervals from its backtest, for every configured level.
-    Numpy reference of the distributed calibration (intervals.spark), which shares fit_from_statistics.
-    Parameters:
-        y, yhat (np.ndarray): Actuals and point forecasts of the backtest windows (N, W, H), oldest window first.
-        sigma (np.ndarray): Per-series scale (N,), positive.
-        pi_conf: The resolved prediction_intervals block.
-        labels: Group label per series (N,), for the group target, the series target's shrinkage
-            and the CQR group pool. None means one pool.
-        native (dict): Optional native bands {level: (lo, hi)} of shape (N, W, H).
-        clip_lower (float): Lower bound of the intervals (resolve_clip_lower), or None.
-        model (str): The model's name, to use its method_by_model entry; None uses the method of the block.
-    Returns: dict level -> dict with
-        method ("conformal", "cqr" or "native"), score, target, q_lo and q_hi (N, H), infinite (N,),
-        shrinkage_weight (float, or None), metrics {name: (N, W) array} computed leave-one-window-out
-        (empty when W < 2), native_metrics {name: (N, W) array} for the uncorrected native band, and
-        level_free {name: (N, W) array}: scaled_ae, wis and native_wis (the same dict for every level).
-    """
-    _check_cube("y", y)
-    _check_cube("yhat", yhat)
-    n, w, h = y.shape
-    sigma = np.asarray(sigma, dtype=float)
-    if sigma.shape != (n,) or not (sigma > 0).all():
-        raise ValueError("sigma must be positive, with one value per series")
-    has_band = native is not None
-    plan = fit_plan(pi_conf, has_band, model)
-    results = {}
-    for level in interval_levels(pi_conf):
-        band = _native_band(native, level, n, w, h)
-        if band is not None and clip_lower is not None:
-            # Calibration and forecast bands are clipped alike.
-            band = (np.maximum(band[0], clip_lower), band[1])
-        cubes = score_cubes(plan, y, yhat, sigma, band)
-
-        def fit(idx):
-            sub = {k: v[:, idx] for k, v in cubes.items()}
-            pools = pools_for(plan, labels, n, len(idx))
-            sub, scale_stats = series_scale_inputs(plan, sub, pools)
-            m_lo = None
-            if plan["kind"] == "cqr" and plan["score"] == "asymmetric" and plan["tail_split"] == "adaptive":
-                stats = numpy_pool_statistics(sub, pools, stat_requests(plan, level, "lower"))
-                q_lo, _ = cqr_lower_from_statistics(plan, level, sub, pools, stats)
-                # Realised lower miss rate of the corrected band; it is close to 0 once lo is clipped.
-                m_lo = float(np.mean(sub["slo"] > q_lo[:, None, :]))
-            stats = numpy_pool_statistics(sub, pools, stat_requests(plan, level, "main", m_lo))
-            stats.update(scale_stats)
-            return fit_from_statistics(plan, level, sub, pools, stats, m_lo, horizon=h)
-
-        def bounds(q_lo, q_hi, j):
-            b = None if band is None else (band[0][:, j:j + 1], band[1][:, j:j + 1])
-            return window_bounds(plan, yhat[:, j:j + 1], b, sigma, q_lo, q_hi)
-
-        q_lo, q_hi, infinite = fit(np.arange(w))
-        metrics = {}
-        if w >= 2:
-            per_window = []
-            for j in range(w):
-                lo, hi = finalize_bounds(*bounds(*fit(np.delete(np.arange(w), j))[:2], j), clip_lower)
-                per_window.append(interval_metrics(y[:, j:j + 1], lo, hi, sigma, level))
-            metrics = {k: np.stack([m[k] for m in per_window], axis=1) for k in per_window[0]}
-        native_metrics = {}
-        if band is not None:
-            per_window = [interval_metrics(y[:, j:j + 1], *finalize_bounds(band[0][:, j:j + 1], band[1][:, j:j + 1],
-                                                                          clip_lower), sigma, level)
-                          for j in range(w)]
-            native_metrics = {k: np.stack([m[k] for m in per_window], axis=1) for k in per_window[0]}
-        results[level] = {
-            "method": plan["kind"], "score": plan["score"], "target": plan["target"], "q_lo": q_lo, "q_hi": q_hi,
-            "infinite": np.asarray(infinite, dtype=bool),
-            "shrinkage_weight": shrinkage_weight(plan, w, h),
-            "metrics": metrics, "native_metrics": native_metrics,
-        }
-    level_free = _level_free_metrics(y, yhat, sigma, results, interval_levels(pi_conf), native is not None)
-    for r in results.values():
-        r["level_free"] = level_free
-    return results
-
-
-def _level_free_metrics(y, yhat, sigma, results: dict, levels, has_band: bool) -> dict:
-    """
-    Metrics that do not belong to one level, as {name: (N, W)}: scaled_ae, and the WIS of the calibrated bands
-    (wis, when W >= 2) and of the native bands (native_wis, when every level has one).
-    """
-    scaled_ae = scaled_absolute_error(y, yhat, sigma)
-    out = {"scaled_ae": scaled_ae}
-    if results[levels[0]]["metrics"]:
-        out["wis"] = wis_from_metrics(scaled_ae, {lv: results[lv]["metrics"]["msis"] for lv in levels}, levels)
-    if has_band and all(results[lv]["native_metrics"] for lv in levels):
-        out["native_wis"] = wis_from_metrics(scaled_ae, {lv: results[lv]["native_metrics"]["msis"] for lv in levels},
-                                             levels)
-    return out

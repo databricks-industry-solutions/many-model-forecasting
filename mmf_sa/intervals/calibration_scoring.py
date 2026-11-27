@@ -1,8 +1,9 @@
-"""Applying the calibration to forecasts, and the output rows of the calibration (restored from the calibrated #232
-for PR 2). The native interval columns of scoring_output are mmf_sa.intervals.scoring.
+"""Applying the calibration to forecasts: apply_joined_corrections, which runs in mapInPandas at scoring time, and the
+fallback corrections of series without calibration. The native interval columns of scoring_output are
+mmf_sa.intervals.scoring.
 
-The rows are calibration_output and the interval metrics. Pandas, apart from the column names (intervals.scoring):
-apply_calibration is the reference of apply_joined_corrections, which runs in mapInPandas at scoring time.
+Pandas, apart from the column names (intervals.scoring). The pandas reference (apply_calibration) and the builders of
+the calibration_output and metric rows are in tests/unit/calibration_reference.py.
 """
 from typing import Optional
 
@@ -10,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from mmf_sa.intervals.config import level_quantiles
-from mmf_sa.intervals.conformal import MARGINAL_POOL, finalize_bounds, merge_small_groups
+from mmf_sa.intervals.conformal import finalize_bounds
 from mmf_sa.intervals.quantiles import quantile_key
 from mmf_sa.intervals.scoring import interval_column, quantiles_column
 
@@ -21,78 +22,6 @@ def _metric_name(name: str, level: Optional[float], native: bool) -> str:
     return f"{'native_' if native else ''}{name}{suffix}"
 
 
-def calibration_rows(model: str, series_col: str, ids, results: dict, features: pd.DataFrame, labels,
-                     n_windows: int, min_scores_per_group: int, clip_lower) -> pd.DataFrame:
-    """
-    calibration_output rows of one model: one row per series, step and level.
-    q_lo and q_hi are in units of sigma (or 1 for score "signed"; of the native half-width for CQR "scaled").
-    """
-    n = len(ids)
-    feats = features.loc[ids]
-    if labels is None:
-        pool = np.full(n, MARGINAL_POOL, dtype=object)
-    else:
-        pool = merge_small_groups(labels, n_windows, min_scores_per_group)
-    frames = []
-    for level, r in results.items():
-        h = r["q_lo"].shape[1]
-        pool_key = (np.full(n, MARGINAL_POOL, dtype=object) if r["target"] == "marginal"
-                    else np.full(n, "", dtype=object) if r["method"] == "native" else pool)
-        frames.append(pd.DataFrame({
-            "model": model,
-            "method": r["method"],
-            "score": r["score"],
-            "coverage_target": r["target"],
-            series_col: np.repeat(np.asarray(ids, dtype=object), h),
-            "pool_key": np.repeat(pool_key, h),
-            "step": np.tile(np.arange(1, h + 1), n),
-            "level": float(level),
-            "q_lo": r["q_lo"].ravel(),
-            "q_hi": r["q_hi"].ravel(),
-            "n_windows": n_windows,
-            "shrinkage_weight": r["shrinkage_weight"],
-            "infinite_bound": np.repeat(r["infinite"], h),
-            "clip_lower": clip_lower,
-            "sigma": np.repeat(feats["sigma"].to_numpy(dtype=float), h),
-            "abc_class": np.repeat(feats["abc_class"].to_numpy(dtype=object), h),
-            "xyz_class": np.repeat(feats["xyz_class"].to_numpy(dtype=object), h),
-            "sb_class": np.repeat(feats["sb_class"].to_numpy(dtype=object), h),
-        }))
-    return pd.concat(frames, ignore_index=True)
-
-
-def metric_rows(model: str, series_col: str, ids, dates, results: dict) -> pd.DataFrame:
-    """
-    Interval metric rows of one model for evaluation_output: one row per series, window and metric
-    (coverage_<L>, miss_lo_<L>, miss_hi_<L>, msis_<L>, width_<L>, computed leave-one-window-out, and native_* for the
-    native band). The level-free metrics (scaled_ae, wis, native_wis) are the same for every level, so they are
-    written once, from the first level.
-    """
-    n, w = dates.shape
-    frames = []
-    for level, r in results.items():
-        for native, metrics in ((False, r["metrics"]), (True, r["native_metrics"])):
-            for name, values in metrics.items():
-                frames.append(pd.DataFrame({
-                    series_col: np.repeat(np.asarray(ids, dtype=object), w),
-                    "backtest_window_start_date": dates.ravel(),
-                    "metric_name": _metric_name(name, level, native),
-                    "metric_value": values.ravel(),
-                }))
-    for name, values in (next(iter(results.values()))["level_free"].items() if results else []):
-        frames.append(pd.DataFrame({
-            series_col: np.repeat(np.asarray(ids, dtype=object), w),
-            "backtest_window_start_date": dates.ravel(),
-            "metric_name": name,
-            "metric_value": values.ravel(),
-        }))
-    if not frames:
-        return pd.DataFrame(columns=[series_col, "backtest_window_start_date", "metric_name", "metric_value"])
-    out = pd.concat(frames, ignore_index=True)
-    out["model"] = model
-    return out
-
-
 def _as_dict(m):
     if m is None or (isinstance(m, float) and np.isnan(m)):
         return {}
@@ -101,40 +30,6 @@ def _as_dict(m):
 
 # Columns of the per-level statistics that median_corrections consumes: one row per level and step.
 FALLBACK_COLUMNS = ("level", "step", "q_lo", "q_hi", "sigma", "method", "score")
-
-
-def mode_value(values: pd.Series):
-    """The most frequent value, the smallest on ties (as intervals.spark.mode_by)."""
-    counts = values.value_counts()
-    return counts[counts == counts.max()].index.min()
-
-
-def fallback_stats(cal_rows: pd.DataFrame, series_col: str) -> pd.DataFrame:
-    """
-    The per-level statistics of calibration_output rows that median_corrections consumes (FALLBACK_COLUMNS): per
-    level and step, q_lo and q_hi are medians over the series; per level, sigma is the median scale of the series
-    (their step-1 rows) and method and score the most frequent. IntervalCalibrator.fallback_corrections computes
-    the same frame in Spark.
-    """
-    steps = cal_rows.groupby(["level", "step"], as_index=False).agg(q_lo=("q_lo", "median"), q_hi=("q_hi", "median"))
-    first = cal_rows[cal_rows["step"] == 1].groupby("level").agg(
-        sigma=("sigma", "median"), method=("method", mode_value), score=("score", mode_value)).reset_index()
-    return steps.merge(first, on="level")[list(FALLBACK_COLUMNS)]
-
-
-def _corrections(cal_rows: pd.DataFrame, series_col: str):
-    """
-    Per-(series, level) corrections from calibration_output rows, plus per-level fallbacks (median_corrections of
-    fallback_stats) for series without rows.
-    """
-    rows = cal_rows.sort_values([series_col, "level", "step"])
-    per_series = {}
-    for (sid, level), g in rows.groupby([series_col, "level"], sort=False):
-        per_series[(str(sid), float(level))] = {
-            "q_lo": g["q_lo"].to_numpy(float), "q_hi": g["q_hi"].to_numpy(float),
-            "sigma": float(g["sigma"].iloc[0]), "method": g["method"].iloc[0], "score": g["score"].iloc[0],
-        }
-    return per_series, median_corrections(fallback_stats(cal_rows, series_col))
 
 
 def series_bounds(yhat: np.ndarray, native: dict, corr: dict, level: float, clip_lower):
@@ -204,7 +99,7 @@ def nest_bounds(level_bounds: dict, median: np.ndarray = None) -> dict:
 def _add_intervals(forecasts: pd.DataFrame, corrections, series_col: str, target: str, levels, output_format: str,
                    clip_lower, fallback: dict):
     """
-    Shared loop of apply_calibration and apply_joined_corrections.
+    Shared loop of apply_joined_corrections and its reference (calibration_reference.apply_calibration).
     corrections(i, sid, level) returns the series' correction dict for a level, or None.
     """
     out = forecasts.drop(columns=["forecast_quantiles"], errors="ignore")
@@ -257,32 +152,6 @@ def _add_intervals(forecasts: pd.DataFrame, corrections, series_col: str, target
         for (side, lv), values in bounds.items():
             out[interval_column(target, side, lv)] = values
     return out, stats
-
-
-def apply_calibration(forecasts: pd.DataFrame, cal_rows: pd.DataFrame, series_col: str, target: str,
-                      levels, output_format: str = "quantile_map"):
-    """
-    Adds the prediction-interval columns of one model's scoring output, from its calibration_output rows.
-    Pure pandas reference of the distributed path (apply_joined_corrections), for tests and small runs.
-    Parameters:
-        forecasts (pd.DataFrame): One row per series with series_col, the target array (point forecast)
-            and optionally forecast_quantiles (native quantiles at forecast time).
-        cal_rows (pd.DataFrame): The model's calibration_output rows.
-        series_col, target (str): Column names.
-        levels: Central levels in percent.
-        output_format (str): quantile_map, lo_hi or both.
-    Series without calibration rows use the per-step median correction of the model. Bounds are null
-    when they cannot be computed (no calibration at all, or a missing native band).
-    Returns: (pd.DataFrame, dict): The forecasts with the interval columns (forecast_quantiles dropped),
-        and counts of series that used the fallback or got null bounds.
-    """
-    levels = sorted(levels)
-    per_series, fallback = _corrections(cal_rows, series_col) if len(cal_rows) else ({}, {})
-    clip_lower = None
-    if len(cal_rows) and cal_rows["clip_lower"].notna().any():
-        clip_lower = float(cal_rows["clip_lower"].dropna().iloc[0])
-    return _add_intervals(forecasts, lambda i, sid, lv: per_series.get((str(sid), float(lv))), series_col, target,
-                          levels, output_format, clip_lower, fallback)
 
 
 def apply_joined_corrections(batch: pd.DataFrame, series_col: str, target: str, levels, output_format: str,

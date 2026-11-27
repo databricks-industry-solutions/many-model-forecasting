@@ -20,10 +20,11 @@ import pytest
 from mmf_sa.exceptions import ConfigurationError
 from mmf_sa.intervals.calibration_config import resolve_clip_lower, resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
-    OTHER_GROUP, calibrate_model, conformal_rank, cqr_bounds, finalize_bounds, interval_metrics, merge_small_groups,
-    residual_bounds, scaled_absolute_error, wis_from_metrics,
+    OTHER_GROUP, conformal_rank, cqr_bounds, finalize_bounds, interval_metrics, residual_bounds, scaled_absolute_error,
+    wis_from_metrics,
 )
-from mmf_sa.intervals.features import classify_series, series_features
+
+from .calibration_reference import calibrate_model, classify_series, merge_small_groups, series_features
 
 GOLDEN = pathlib.Path(__file__).parent / "data" / "calibration_golden.npz"
 TOL = 1e-9

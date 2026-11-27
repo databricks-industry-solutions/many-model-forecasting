@@ -420,11 +420,11 @@ calibrate_intervals(spark, train_data="cat.sch.uc_train_data", evaluation_output
 | Module | Role |
 |---|---|
 | `mmf_sa/intervals/calibrator.py` | `calibrate_intervals` and `IntervalCalibrator`: run selection, reading the tables, the split of levels between CQR and conformal, writing the three output tables. |
-| `mmf_sa/intervals/conformal.py` | Pure numpy. The reference implementation (`calibrate_model`): scores, pools, conformal quantiles, CQR corrections, bounds and metrics. |
-| `mmf_sa/intervals/spark.py` | The same calibration distributed: exact pooled order statistics in Spark, the per-series combination in `applyInPandas`. Tests check it against `conformal.calibrate_model`. |
-| `mmf_sa/intervals/features.py` | Per-series scale and classes (ABC, XYZ, Syntetos-Boylan), group labels, backtest cubes. |
+| `mmf_sa/intervals/conformal.py` | Pure numpy. The math of the calibration, run by `spark.py` in pandas UDFs: scores, conformal quantiles, shrinkage, CQR corrections, bounds and metrics. |
+| `mmf_sa/intervals/spark.py` | The same calibration distributed: exact pooled order statistics in Spark, the per-series combination in `applyInPandas`. Tests check it against `calibrate_model`, its numpy reference in `tests/unit/calibration_reference.py`. |
+| `mmf_sa/intervals/features.py` | Constants of the per-series scale and classes (ABC, XYZ, Syntetos-Boylan), and the user columns of `group_col`. |
 | `mmf_sa/intervals/calibration_config.py` | The calibration settings, their defaults and validation. |
-| `mmf_sa/intervals/calibration_scoring.py` | Applying the corrections to the forecasts (clipping, nesting), and the output rows. |
+| `mmf_sa/intervals/calibration_scoring.py` | Applying the corrections to the forecasts (clipping, nesting), and the fallback for series without calibration. |
 
 #### Data flow
 

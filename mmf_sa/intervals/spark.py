@@ -1,8 +1,8 @@
 """Distributed prediction-interval calibration.
 
-Spark counterpart of intervals.conformal.calibrate_model. Nothing that grows with the number of series is
-collected to the driver: only window/horizon counts, group-label counts, pool order statistics
-(pools x steps x requests), the adaptive-split miss rates, and scalars.
+Spark counterpart of calibrate_model, the numpy reference in tests/unit/calibration_reference.py (for tests). Nothing
+that grows with the number of series is collected to the driver: only window/horizon counts, group-label counts, pool
+order statistics (pools x steps x requests), the adaptive-split miss rates, and scalars.
 
 - Backtest rows are aligned and exploded to one row per series, window and step (long_backtest).
 - Pool quantiles are exact order statistics: row_number() over (fold, pool, step) ordered by score,
@@ -120,7 +120,7 @@ def _mode(sdf: DataFrame, column: str) -> int:
 
 
 def mode_by(sdf: DataFrame, key: str, column: str) -> DataFrame:
-    """Most frequent value of column per key, the smallest on ties (as calibration_scoring.mode_value)."""
+    """Most frequent value of column per key, the smallest on ties (as calibration_reference.mode_value)."""
     counts = sdf.groupBy(key, column).count()
     rank = Window.partitionBy(key).orderBy(F.col("count").desc(), F.col(column).asc())
     return counts.withColumn("_rn", F.row_number().over(rank)).filter(F.col("_rn") == 1).select(key, column)
@@ -136,7 +136,7 @@ def _all_finite(arr):
 
 def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: bool, require_native: bool = False):
     """
-    One model's backtest rows aligned as intervals.features.backtest_cubes does, exploded to one row per
+    One model's backtest rows aligned as calibration_reference.backtest_cubes does, exploded to one row per
     series, window and step.
     Parameters:
         eval_sdf (DataFrame): The model's evaluation_output rows (series_col as string,
@@ -235,7 +235,7 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
 
 
 def classify(features: DataFrame, series_col: str) -> DataFrame:
-    """Syntetos-Boylan, ABC, XYZ and ABC x XYZ classes, as intervals.features.classify_series (ties by series id)."""
+    """Syntetos-Boylan, ABC, XYZ and ABC x XYZ classes, as calibration_reference.classify_series (ties by series id)."""
     sb = (F.when((F.col("adi") < SB_ADI) & (F.col("cv2") < SB_CV2), "smooth")
           .when(F.col("adi") < SB_ADI, "erratic")
           .when(F.col("cv2") < SB_CV2, "intermittent").otherwise("lumpy"))
@@ -262,7 +262,7 @@ def classify(features: DataFrame, series_col: str) -> DataFrame:
 
 
 def label_column(pi_conf):
-    """Spark expression of the group label (intervals.features.group_labels), or None."""
+    """Spark expression of the group label (calibration_reference.group_labels), or None."""
     group_col = pi_conf["coverage"]["group_col"]
     if group_col is None:
         return None
@@ -271,7 +271,8 @@ def label_column(pi_conf):
 
 
 def merged_pools(spark: SparkSession, labels: DataFrame, plan: dict, w: int, has_labels: bool) -> DataFrame:
-    """Small table label -> pool_full / pool_lowo (merged for W and W - 1 windows), as intervals.conformal.pools_for."""
+    """Small table label -> pool_full / pool_lowo (merged for W and W - 1 windows), as calibration_reference.pools_for.
+    """
     counts = labels.groupBy("_label").agg(F.count(F.lit(1)).alias("_count")).toPandas()
     rows = []
     for label, count in zip(counts["_label"], counts["_count"]):
@@ -312,7 +313,7 @@ def folded(long: DataFrame, w: int) -> DataFrame:
 
 def series_scale_scores(folded_rows: DataFrame, series_col: str, plan: dict, e) -> Tuple[DataFrame, DataFrame]:
     """
-    The scaled scores es = e / c_i of the series_scale target per fold, as intervals.conformal.series_scale_inputs:
+    The scaled scores es = e / c_i of the series_scale target per fold, as calibration_reference.series_scale_inputs:
     c_i = (n_i d_i + kappa d_pool) / ((n_i + kappa) d_pool), with d_i the mean |e| of the series in the fold and
     d_pool that of its pool (1 when d_pool is 0).
     Returns: (rows with fold, pool, step, e and es; the small table fold, pool, _d_pool).
@@ -333,7 +334,7 @@ def series_scale_scores(folded_rows: DataFrame, series_col: str, plan: dict, e) 
 
 def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict) -> dict:
     """
-    Exact pool order statistics of every fold, as intervals.conformal.numpy_pool_statistics.
+    Exact pool order statistics of every fold, as calibration_reference.numpy_pool_statistics.
     Parameters:
         scored (DataFrame): Folded rows with fold, pool, step and the score columns.
         requests (dict): fold -> list of (score, q, upper, steps_pooled) requests.
@@ -472,7 +473,7 @@ def batch_udf_final(pdf, *, plan, levels, has_band, w, h, clip_lower, stats, m_l
         if band is not None:
             for j in range(w):
                 add_metrics(j, lv, *finalize_bounds(band[0][:, j:j + 1], band[1][:, j:j + 1], clip_lower), True)
-    # Level-free metrics, as _level_free_metrics in intervals.conformal: scaled_ae, and the WIS of the calibrated
+    # Level-free metrics, as _level_free_metrics in calibration_reference: scaled_ae, and the WIS of the calibrated
     # and of the native bands (from the msis of every level).
     level_free = {"scaled_ae": scaled_absolute_error(y, yhat, sigma)}
     if w >= 2:
@@ -594,7 +595,7 @@ def _band_statistics(spark: SparkSession, long: DataFrame, series_col: str, plan
 def calibrate_model_spark(spark: SparkSession, eval_sdf: DataFrame, features: DataFrame, series_col: str,
                           model: str, pi_conf, clip_lower, materializer: Materializer):
     """
-    Calibrates one model in Spark, as intervals.conformal.calibrate_model.
+    Calibrates one model in Spark, as calibration_reference.calibrate_model.
     Parameters:
         eval_sdf (DataFrame): The model's evaluation_output rows for the run (series_col as string).
         features (DataFrame): Per-series sigma, classes and group columns (series_col as string).

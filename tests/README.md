@@ -143,6 +143,7 @@ Test configuration is managed through:
 - `pytest.ini`: Main pytest configuration
 - `tests/conftest.py`: Common fixtures and setup
 - `tests/unit/fixtures.py`: Existing project fixtures
+- `tests/unit/calibration_reference.py`: Numpy reference of the prediction-interval calibration, that the Spark path is checked against
 
 ## Output
 

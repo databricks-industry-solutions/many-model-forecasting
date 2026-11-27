@@ -1,12 +1,12 @@
 """Equality of the distributed calibration (mmf_sa.intervals.spark) with the numpy reference.
 
-Tests cover, against conformal.calibrate_model on the same data:
+Tests cover, against calibration_reference.calibrate_model on the same data:
 - every method / pool / score: CQR asymmetric (adaptive and equal split), symmetric, scaled; residual
   conformal marginal, group, series (pooled horizon or not), signed score; native
 - per-model methods (method_by_model), with and without native bands
 - small groups merged into __other__, infinite ranks, ties, dropped series, missing native quantiles
 - the M5 golden fixture with the default settings
-- Spark classification against features.classify_series, with ties
+- Spark classification against calibration_reference.classify_series, with ties
 
 These tests need Spark Python workers (PySpark >= 3.5 on Python <= 3.11 locally); they are skipped otherwise.
 """
@@ -20,10 +20,10 @@ from pyspark.sql import functions as F
 from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
 from mmf_sa.intervals.config import level_quantiles
 from mmf_sa.intervals.quantiles import quantile_key
-from mmf_sa.intervals.conformal import calibrate_model
-from mmf_sa.intervals.features import classify_series, series_features
 from mmf_sa.intervals.calibration_scoring import _metric_name, correction_column
 from mmf_sa.intervals import spark as cs
+
+from .calibration_reference import calibrate_model, classify_series, series_features
 
 GOLDEN = pathlib.Path(__file__).parent / "data" / "calibration_golden.npz"
 TOL = 1e-12

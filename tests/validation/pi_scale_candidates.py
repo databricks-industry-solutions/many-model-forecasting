@@ -5,8 +5,8 @@
 # MAGIC The default conformal target (`series_scale`) divides each series' residual scores by a scale factor
 # MAGIC c_i = (n_i d_i + kappa d_pool) / ((n_i + kappa) d_pool). With d = mean |e| and n_i = W x H scores it under-covered
 # MAGIC on M4 monthly (`pi_calibration_coverage.py`). This notebook reuses the backtest and forecasts of that run and, with
-# MAGIC the numpy reference (`intervals.conformal.calibrate_model`, method conformal for every model), compares candidate
-# MAGIC scale statistics and weights on the held-out horizon:
+# MAGIC the numpy reference (`calibrate_model` in `tests/unit/calibration_reference.py`, method conformal for every
+# MAGIC model), compares candidate scale statistics and weights on the held-out horizon:
 # MAGIC
 # MAGIC * statistic d: `mean` |e|, `rms` (root mean square of e), `q80` (80% quantile of |e|);
 # MAGIC * weight n_i: `scores` (W x H) or `windows` (W);
@@ -40,6 +40,7 @@ dbutils.library.restartPython()
 
 import json
 import pathlib
+import sys
 
 import numpy as np
 import pandas as pd
@@ -47,14 +48,19 @@ from pyspark.sql import functions as F
 
 from mmf_sa.intervals import conformal
 from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
-from mmf_sa.intervals.features import backtest_cubes
+
+# The numpy reference of the calibration is in the test package (tests/unit/calibration_reference.py), not in mmf_sa:
+# run this notebook from a checkout of the repository (e.g. a Git folder), whose root is two levels up.
+sys.path.insert(0, str(pathlib.Path.cwd().parents[1]))
+from tests.unit import calibration_reference as reference  # noqa: E402
+from tests.unit.calibration_reference import backtest_cubes  # noqa: E402
 
 DATASETS = [d.strip() for d in dbutils.widgets.get("datasets").split(",") if d.strip()]
 N_SERIES, W = int(dbutils.widgets.get("n_series")), int(dbutils.widgets.get("windows"))
 CATALOG, SCHEMA = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 H_OF = {"m5": 28, "m4_monthly": 18}
 LEVELS = [80, 95]
-ORIGINAL = {"pool_mean_abs": conformal.pool_mean_abs, "series_scale_factors": conformal.series_scale_factors}
+ORIGINAL = {"pool_mean_abs": reference.pool_mean_abs, "series_scale_factors": reference.series_scale_factors}
 
 # COMMAND ----------
 
@@ -129,12 +135,12 @@ def install(how, weight):
         out[ok] = (n_i * d_i[ok] + kappa * d_pool[ok]) / ((n_i + kappa) * d_pool[ok])
         return out
 
-    conformal.pool_mean_abs, conformal.series_scale_factors = pool_stat, factors
+    reference.pool_mean_abs, reference.series_scale_factors = pool_stat, factors
 
 
 def restore():
-    conformal.pool_mean_abs = ORIGINAL["pool_mean_abs"]
-    conformal.series_scale_factors = ORIGINAL["series_scale_factors"]
+    reference.pool_mean_abs = ORIGINAL["pool_mean_abs"]
+    reference.series_scale_factors = ORIGINAL["series_scale_factors"]
 
 
 CANDIDATES = {f"{how}_{weight}": (how, weight) for how in ("mean", "rms", "q80") for weight in ("scores", "windows")}
@@ -208,7 +214,7 @@ for dataset in DATASETS:
             if cand is not None:
                 install(*cand)
             try:
-                res = conformal.calibrate_model(y, yhat, sigma, pi, labels=labels, clip_lower=clip_lower, model=model)
+                res = reference.calibrate_model(y, yhat, sigma, pi, labels=labels, clip_lower=clip_lower, model=model)
             finally:
                 restore()
             out[name] = {}

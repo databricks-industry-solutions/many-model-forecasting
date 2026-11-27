@@ -52,6 +52,7 @@ dbutils.library.restartPython()
 import io
 import json
 import pathlib
+import sys
 import time
 import urllib.request
 import zipfile
@@ -61,7 +62,11 @@ import pandas as pd
 from pyspark.sql import functions as F
 
 from mmf_sa import calibrate_intervals, run_forecast
-from mmf_sa.intervals.features import backtest_cubes
+
+# The numpy reference of the calibration is in the test package (tests/unit/calibration_reference.py), not in mmf_sa:
+# run this notebook from a checkout of the repository (e.g. a Git folder), whose root is two levels up.
+sys.path.insert(0, str(pathlib.Path.cwd().parents[1]))
+from tests.unit.calibration_reference import backtest_cubes  # noqa: E402
 
 DATASET = dbutils.widgets.get("dataset")
 N_SERIES, W = int(dbutils.widgets.get("n_series")), int(dbutils.widgets.get("windows"))

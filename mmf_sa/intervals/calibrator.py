@@ -421,7 +421,7 @@ class IntervalCalibrator:
     def fallback_corrections(self, cal: DataFrame) -> dict:
         """
         Per-level median corrections for series without calibration rows: the statistics of
-        calibration_scoring.fallback_stats, computed in Spark. Only levels x horizon rows are collected.
+        calibration_reference.fallback_stats, computed in Spark. Only levels x horizon rows are collected.
         """
         steps = cal.groupBy("level", "step").agg(
             expr("percentile(q_lo, 0.5)").alias("q_lo"), expr("percentile(q_hi, 0.5)").alias("q_hi"))
