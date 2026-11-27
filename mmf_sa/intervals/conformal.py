@@ -99,123 +99,6 @@ def _check_cube(name: str, cube: np.ndarray) -> None:
         raise ValueError(f"{name} contains non-finite values")
 
 
-def _labels_or_marginal(labels, n_series: int) -> np.ndarray:
-    if labels is None:
-        return np.zeros(n_series, dtype=int)
-    labels = np.asarray(labels, dtype=object)
-    if labels.shape != (n_series,):
-        raise ValueError(f"labels must have one entry per series ({n_series}), got shape {labels.shape}")
-    return labels
-
-
-def group_tail_quantiles(scores: np.ndarray, labels, level: float, min_scores_per_group: int):
-    """
-    Per-group, per-step tail quantiles of signed scores (Mondrian conformal).
-    Parameters:
-        scores (np.ndarray): Signed scores (N, W, H).
-        labels: Group label per series (N,). All series in one pool when None.
-        level (float): Central level in percent.
-        min_scores_per_group (int): Smaller groups are merged into one pool.
-    Returns: (q_lo, q_hi, infinite): q_lo and q_hi of shape (N, H), infinite of shape (N,).
-    """
-    n, w, h = scores.shape
-    labels = merge_small_groups(_labels_or_marginal(labels, n), w, min_scores_per_group)
-    q_lo, q_hi = np.empty((n, h)), np.empty((n, h))
-    inf = np.zeros(n, dtype=bool)
-    for g in pd.unique(labels):
-        m = labels == g
-        lo, hi, f = tail_quantiles(scores[m].reshape(-1, h), level)
-        q_lo[m], q_hi[m], inf[m] = lo, hi, f
-    return q_lo, q_hi, inf
-
-
-def residual_quantiles(
-        scores: np.ndarray,
-        level: float,
-        target: str = "series",
-        labels=None,
-        shrinkage_kappa: float = 10,
-        min_scores_per_group: int = 100,
-        pool_horizon="auto",
-        pool_windows: Optional[int] = None,
-):
-    """
-    Conformal quantiles of signed backtest residual scores, for one model and one level.
-    Parameters:
-        scores (np.ndarray): Signed scores (N, W, H), e.g. (y - yhat) / sigma.
-        level (float): Central level in percent.
-        target (str): "marginal" (one pool), "group" (one pool per label) or "series"
-            (per-series quantiles shrunk toward the group with lambda = W / (W + kappa)).
-        labels: Group label per series (N,), used by "group" and "series". None means one pool.
-        shrinkage_kappa (float): kappa of the series target.
-        min_scores_per_group (int): Smaller groups are merged into one pool.
-        pool_horizon: Series target only. True pools the H steps of a series and keeps the
-            group's step profile; False estimates each step from the W windows; "auto" pools
-            when W < pool_windows.
-        pool_windows (int): Windows below which "auto" pools: windows_for_finite_bounds of the widest calibrated
-            level (fit_plan). None uses that of a 95% interval (39), the widest default level.
-    Returns: (q_lo, q_hi, infinite): q_lo and q_hi of shape (N, H), in score units; infinite (N,)
-        flags series whose quantile rank had to be clipped.
-    """
-    _check_cube("scores", scores)
-    n, w, h = scores.shape
-    if target == "marginal":
-        return group_tail_quantiles(scores, None, level, min_scores_per_group)
-    if target == "group":
-        return group_tail_quantiles(scores, labels, level, min_scores_per_group)
-    if target != "series":
-        raise ValueError(f"Unknown coverage target {target!r}")
-
-    labels = merge_small_groups(_labels_or_marginal(labels, n), w, min_scores_per_group)
-    g_lo, g_hi, _ = group_tail_quantiles(scores, labels, level, 1)
-    lam = w / (w + shrinkage_kappa)
-    if pool_windows is None:
-        pool_windows = windows_for_finite_bounds(95)
-    pool = (w < pool_windows) if pool_horizon == "auto" else bool(pool_horizon)
-    if pool:
-        # Per series over its W*H scores; the group's step profile is applied as a ratio.
-        s_lo, s_hi, s_inf = tail_quantiles(scores.reshape(n, -1).T, level)
-        r_lo, r_hi = np.ones((n, h)), np.ones((n, h))
-        for g in pd.unique(labels):
-            m = labels == g
-            all_lo, all_hi, _ = tail_quantiles(scores[m].reshape(-1), level)
-            if abs(all_lo) > 1e-9:
-                r_lo[m] = g_lo[m] / all_lo
-            if abs(all_hi) > 1e-9:
-                r_hi[m] = g_hi[m] / all_hi
-        q_lo = lam * s_lo[:, None] * r_lo + (1 - lam) * g_lo
-        q_hi = lam * s_hi[:, None] * r_hi + (1 - lam) * g_hi
-    else:
-        s_lo, s_hi, s_inf = tail_quantiles(scores.transpose(1, 0, 2), level)
-        q_lo = lam * s_lo + (1 - lam) * g_lo
-        q_hi = lam * s_hi + (1 - lam) * g_hi
-    return q_lo, q_hi, np.full(n, bool(s_inf))
-
-
-def pooled_upper_quantile(scores: np.ndarray, labels, q: float, shrinkage_kappa: float = None,
-                          min_scores_per_group: int = 100):
-    """
-    Upper conformal quantile at level q of CQR scores (N, W, H), per group and step.
-    With shrinkage_kappa, the per-series quantile (steps pooled) is shrunk toward the group
-    with lambda = W / (W + kappa). The group's step profile is added, not multiplied, because
-    CQR scores can be negative or close to zero.
-    Returns: (q, infinite): q of shape (N, H) and infinite of shape (N,).
-    """
-    n, w, h = scores.shape
-    labels = merge_small_groups(_labels_or_marginal(labels, n), w, min_scores_per_group)
-    out, q_all = np.empty((n, h)), np.empty(n)
-    inf = np.zeros(n, dtype=bool)
-    for g in pd.unique(labels):
-        m = labels == g
-        out[m], inf[m] = upper_quantile(scores[m].reshape(-1, h), q)
-        q_all[m], _ = upper_quantile(scores[m].reshape(-1), q)
-    if shrinkage_kappa is None:
-        return out, inf
-    q_series, _ = upper_quantile(scores.reshape(n, -1).T, q)
-    lam = w / (w + shrinkage_kappa)
-    return lam * (q_series[:, None] + out - q_all[:, None]) + (1 - lam) * out, inf
-
-
 def pool_mean_abs(e: np.ndarray, pools: np.ndarray) -> dict:
     """Mean absolute residual score of each pool, over its series' scores (N, W, H)."""
     return {p: float(np.abs(e[pools == p]).mean()) for p in pd.unique(pools)}
@@ -274,75 +157,6 @@ def native_half_width(lo: np.ndarray, hi: np.ndarray, sigma: np.ndarray) -> np.n
     return np.maximum((hi - lo) / 2, 1e-3 * sigma[:, None, None])
 
 
-def cqr_corrections(
-        y: np.ndarray,
-        yhat: np.ndarray,
-        lo: np.ndarray,
-        hi: np.ndarray,
-        sigma: np.ndarray,
-        level: float,
-        score: str = "asymmetric",
-        tail_split: str = "adaptive",
-        pool: str = "group",
-        labels=None,
-        shrinkage_kappa: float = 10,
-        min_scores_per_group: int = 100,
-):
-    """
-    CQR corrections of a native band from its misses on the backtest windows (Romano et al., 2019).
-    lo and hi must already be clipped the way the forecast bands will be (clip_lower), so that the
-    scores are computed against the bounds the corrections are applied to.
-    Parameters:
-        y, yhat, lo, hi (np.ndarray): Actuals, point forecasts and native band (N, W, H).
-        sigma (np.ndarray): Per-series scale (N,).
-        level (float): Central level in percent.
-        score (str): "asymmetric" (one score per tail), "symmetric" (one score max(lo - y, y - hi))
-            or "scaled" (|y - yhat| divided by the native half-width).
-        tail_split (str): Asymmetric only. "equal" gives each tail alpha/2. "adaptive" gives the upper
-            tail whatever share of alpha the lower tail does not use on the calibration windows.
-        pool (str): "marginal", "group" (per label) or "series" (shrunk toward the group).
-        labels: Group label per series (N,).
-        shrinkage_kappa (float): kappa of the series pool.
-        min_scores_per_group (int): Smaller groups are merged into one pool.
-    Returns: (q_lo, q_hi, infinite): corrections of shape (N, H), in units of sigma (asymmetric,
-        symmetric) or of the native half-width (scaled); infinite (N,) flags clipped ranks.
-    """
-    for name, cube in (("y", y), ("yhat", yhat), ("lo", lo), ("hi", hi)):
-        _check_cube(name, cube)
-    if pool not in ("marginal", "group", "series"):
-        raise ValueError(f"Unknown CQR pool {pool!r}")
-    n = y.shape[0]
-    labels = None if pool == "marginal" else labels
-    kappa = shrinkage_kappa if pool == "series" else None
-    s3 = sigma[:, None, None]
-    a = 1 - level / 100
-
-    def pooled(scores, q):
-        return pooled_upper_quantile(scores, _labels_or_marginal(labels, n), q, kappa, min_scores_per_group)
-
-    if score == "symmetric":
-        q, inf = pooled(np.maximum(lo - y, y - hi) / s3, 1 - a)
-        return q, q, inf
-    if score == "scaled":
-        q, inf = pooled(np.abs(y - yhat) / native_half_width(lo, hi, sigma), 1 - a)
-        return q, q, inf
-    if score != "asymmetric":
-        raise ValueError(f"Unknown CQR score {score!r}")
-    s_lo = (lo - y) / s3
-    s_hi = (y - hi) / s3
-    q_lo, inf_lo = pooled(s_lo, 1 - a / 2)
-    if tail_split == "equal":
-        q_hi_level = 1 - a / 2
-    elif tail_split == "adaptive":
-        # Realised lower miss rate of the corrected band; it is close to 0 once lo is clipped.
-        m_lo = float(np.mean(s_lo > q_lo[:, None, :]))
-        q_hi_level = min(1 - a + m_lo, 1 - a / 2)
-    else:
-        raise ValueError(f"Unknown CQR tail split {tail_split!r}")
-    q_hi, inf_hi = pooled(s_hi, q_hi_level)
-    return q_lo, q_hi, inf_lo | inf_hi
-
-
 def residual_bounds(yhat: np.ndarray, sigma: np.ndarray, q_lo: np.ndarray, q_hi: np.ndarray):
     """Bounds yhat + sigma * q for residual quantiles q of shape (N, H), applied to forecasts (N, K, H)."""
     s3 = sigma[:, None, None]
@@ -351,7 +165,7 @@ def residual_bounds(yhat: np.ndarray, sigma: np.ndarray, q_lo: np.ndarray, q_hi:
 
 def cqr_bounds(yhat: np.ndarray, lo: np.ndarray, hi: np.ndarray, sigma: np.ndarray,
                q_lo: np.ndarray, q_hi: np.ndarray, score: str = "asymmetric"):
-    """Corrected bounds of native bands (N, K, H), for corrections of shape (N, H) from cqr_corrections."""
+    """Corrected bounds of native bands (N, K, H), for CQR corrections of shape (N, H) from fit_from_statistics."""
     if score == "scaled":
         half = native_half_width(lo, hi, sigma)
         return yhat - q_lo[:, None, :] * half, yhat + q_hi[:, None, :] * half
@@ -608,7 +422,7 @@ def fit_from_statistics(plan: dict, level: float, cubes: dict, pools: np.ndarray
     Calibration of a set of series from their own score cubes (N, W, H) and the pool statistics, which may
     have been computed over many more series (numpy_pool_statistics or the Spark path).
     horizon is only needed for the native method, which has no scores.
-    Returns: (q_lo, q_hi, infinite): (N, H), (N, H), (N,), as residual_quantiles / cqr_corrections.
+    Returns: (q_lo, q_hi, infinite): q_lo and q_hi of shape (N, H), infinite of shape (N,).
     """
     n = len(pools)
     if plan["kind"] == "native":
