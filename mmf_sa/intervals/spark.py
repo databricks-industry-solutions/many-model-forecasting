@@ -262,7 +262,7 @@ def classify(features: DataFrame, series_col: str) -> DataFrame:
 
 
 def label_column(pi_conf):
-    """Spark expression of the group label (calibration_reference.group_labels), or None."""
+    """Spark expression of the group label for coverage.group_col ("auto" is ABC x XYZ), or None."""
     group_col = pi_conf["coverage"]["group_col"]
     if group_col is None:
         return None

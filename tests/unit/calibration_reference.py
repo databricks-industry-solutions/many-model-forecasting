@@ -8,7 +8,7 @@ the rest, written once more in numpy: the backtest cubes, the features and class
 and the application of the corrections.
 
 Backtest values are cubes of shape (N series, W windows, H steps). The validation notebooks (tests/validation) import
-it too.
+it too, for backtest_cubes.
 """
 import numpy as np
 import pandas as pd
@@ -24,12 +24,13 @@ from mmf_sa.intervals.features import ABC_SHARES, SB_ADI, SB_CV2
 from mmf_sa.intervals.quantiles import quantile_key
 
 
-# --- Backtest alignment (intervals.spark.long_backtest) -----------------------------------------------------------
+# --- Backtest alignment, for the validation notebooks (intervals.spark.long_backtest) -----------------------------
 
 
 def backtest_cubes(frame: pd.DataFrame, series_col: str, levels=(), require_native: bool = False):
     """
-    Cubes of one model's backtest rows from evaluation_output.
+    Cubes of one model's backtest rows from evaluation_output, for the validation notebooks (tests/validation). The
+    unit tests check spark.long_backtest against the cubes they build the rows from, so they do not need this.
     Parameters:
         frame (pd.DataFrame): Rows with series_col, backtest_window_start_date, forecast and actual
             arrays, and optionally forecast_quantiles maps.
