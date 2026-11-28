@@ -7,6 +7,7 @@ Tests cover, against calibration_reference.calibrate_model on the same data:
 - small groups merged into __other__, infinite ranks, ties, dropped series, missing native quantiles
 - the M5 golden fixture with the default settings
 - Spark classification against calibration_reference.classify_series, with ties
+- group labels for coverage.group_col
 - the calibration_output and metric rows: columns, merged pools, counts
 
 These tests need Spark Python workers (PySpark >= 3.5 on Python <= 3.11 locally); they are skipped otherwise.
@@ -277,6 +278,24 @@ def test_spark_output_rows(spark, overrides, method, target, weight):
     assert set(metrics["model"]) == {"AutoETS"}
     # Level-free metrics are written once per series and window, not once per level.
     assert metrics.groupby("metric_name").size().eq(n * w).all()
+
+
+def test_spark_group_labels(spark):
+    """The group label of each series for coverage.group_col: none, ABC x XYZ, or user columns joined with "|"."""
+    feats = spark.createDataFrame(pd.DataFrame({
+        "uid": ["a", "b", "c"], "abc_xyz": ["AX", "BY", "CZ"], "store": ["s1", "s2", None],
+        "sb_class": ["smooth", "intermittent", "lumpy"]}))
+
+    def labels(**coverage):
+        label = cs.label_column(_pi(coverage=coverage))
+        if label is None:
+            return None
+        return [r["_label"] for r in feats.select("uid", label.alias("_label")).orderBy("uid").collect()]
+
+    assert labels() is None  # no groups by default
+    assert labels(group_col="auto") == ["AX", "BY", "CZ"]
+    assert labels(group_col="store") == ["s1", "s2", "None"]  # a missing value is a group of its own
+    assert labels(group_col=["store", "sb_class"]) == ["s1|smooth", "s2|intermittent", "None|lumpy"]
 
 
 def test_spark_classes_match_pandas(spark):

@@ -13,7 +13,6 @@ it too.
 import numpy as np
 import pandas as pd
 
-from mmf_sa.exceptions import ConfigurationError
 from mmf_sa.intervals.calibration_scoring import _add_intervals, median_corrections, FALLBACK_COLUMNS
 from mmf_sa.intervals.config import interval_levels, level_quantiles
 from mmf_sa.intervals.conformal import (
@@ -100,7 +99,7 @@ def backtest_cubes(frame: pd.DataFrame, series_col: str, levels=(), require_nati
     }
 
 
-# --- Features, classes and group labels (intervals.spark.series_features, classify, label_column) -----------------
+# --- Features and classes (intervals.spark.series_features, classify) ---------------------------------------------
 
 
 def series_features(y: np.ndarray, season_length: int) -> dict:
@@ -152,21 +151,6 @@ def classify_series(features: pd.DataFrame) -> pd.DataFrame:
         out["xyz_class"] = "X"
     out["abc_xyz"] = out["abc_class"] + out["xyz_class"]
     return out
-
-
-def group_labels(features: pd.DataFrame, pi_conf):
-    """
-    Group label per series (in the order of features.index) for coverage.group_col, or None.
-    "auto" is ABC x XYZ; several columns are combined as "a|b".
-    """
-    group_col = pi_conf["coverage"]["group_col"]
-    if group_col is None:
-        return None
-    cols = ["abc_xyz"] if group_col == "auto" else ([group_col] if isinstance(group_col, str) else list(group_col))
-    missing = [c for c in cols if c not in features.columns]
-    if missing:
-        raise ConfigurationError(f"prediction_intervals.coverage.group_col: column(s) {missing} not found")
-    return features[cols].astype(str).agg("|".join, axis=1).to_numpy(dtype=object)
 
 
 def positive_sigma(sigma: np.ndarray):

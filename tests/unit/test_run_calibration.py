@@ -5,7 +5,7 @@ Tests cover:
   toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
   (method_by_model), clipping, and leave-one-window-out metrics
 - backtest_cubes: window alignment, dropped series, native bands and their fallbacks
-- Group labels and the scale fallback
+- The user group columns and the scale fallback
 - Unsupported settings
 - pool_horizon "auto": pools a series' horizon steps below the windows the widest level needs (39 at 95%)
 """
@@ -22,7 +22,7 @@ from mmf_sa.intervals.features import group_columns
 from mmf_sa.exceptions import ConfigurationError
 
 from .calibration_reference import (
-    backtest_cubes, calibrate_model, classify_series, group_labels, positive_sigma,
+    backtest_cubes, calibrate_model, positive_sigma,
 )
 
 
@@ -304,23 +304,11 @@ def test_backtest_cubes_drops_non_finite_and_short_arrays():
     assert len(out["ids"]) == 0 and out["dropped"] == 3
 
 
-def _features():
-    f = pd.DataFrame({"sigma": [1.0, 2.0, 0.5], "volume": [10.0, 5.0, 1.0], "cv": [0.5, 1.0, 2.0],
-                      "adi": [1.0, 2.0, 3.0], "cv2": [0.1, 0.2, 0.9], "store": ["s1", "s2", "s1"]},
-                     index=pd.Index(["a", "b", "c"], name="uid"))
-    return classify_series(f)
-
-
-def test_group_labels():
-    f = _features()
-    assert group_labels(f, _pi()) is None  # no groups by default
-    assert list(group_labels(f, _pi(coverage={"group_col": "auto"}))) == list(f["abc_xyz"])
-    assert list(group_labels(f, _pi(coverage={"group_col": ["store", "sb_class"]}))) == [
-        "s1|smooth", "s2|intermittent", "s1|lumpy"]
-    assert group_labels(f, _pi(cqr_pool="marginal", coverage={"target": "marginal", "group_col": None})) is None
+def test_group_columns():
+    """The user columns of train_data that group_col names; MMF's own classes are computed, not read."""
+    assert group_columns(_pi()) == []
+    assert group_columns(_pi(coverage={"group_col": "auto"})) == []
     assert group_columns(_pi(coverage={"group_col": ["store", "abc_class"]})) == ["store"]
-    with pytest.raises(ConfigurationError, match="not found"):
-        group_labels(f, _pi(coverage={"group_col": "region"}))
 
 
 def test_positive_sigma():

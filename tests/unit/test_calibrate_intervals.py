@@ -175,6 +175,24 @@ def _calibrator(spark, levels=(80,)):
                               train_data=pd.DataFrame())
 
 
+def _features_calibrator(spark, train, **coverage):
+    pi = resolve_prediction_intervals_conf({"enabled": True, "coverage": coverage})
+    settings = OmegaConf.create({"group_id": "unique_id", "date_col": "ds", "target": "y", "freq": "D",
+                                 "output_prefix": "default.pi_features", "prediction_intervals": pi})
+    return IntervalCalibrator(spark, settings, train_data=train)
+
+
+def _first_windows(spark, ids, start="2024-03-01"):
+    return spark.createDataFrame(pd.DataFrame({"unique_id": list(ids),
+                                               "backtest_window_start_date": pd.Timestamp(start)}))
+
+
+def test_a_missing_group_column_is_reported(spark):
+    cal = _features_calibrator(spark, _train(n_series=2), group_col=["region"])
+    with pytest.raises(ConfigurationError, match=r"\['region'\] not found in train_data"):
+        cal.calibration_features(_first_windows(spark, ["s0", "s1"]), cal.materializer())
+
+
 def test_native_map_falls_back_to_the_bounds_row_by_row(spark_session):
     """An all-NULL y_quantiles column (pre-created, or left by an earlier quantile_map run) must not hide the bounds."""
     schema = "uid string, y_quantiles map<string,array<double>>, y_lo_80 array<double>, y_hi_80 array<double>"
