@@ -193,6 +193,27 @@ def test_a_missing_group_column_is_reported(spark):
         cal.calibration_features(_first_windows(spark, ["s0", "s1"]), cal.materializer())
 
 
+def _sigma(spark, train, ids):
+    cal = _features_calibrator(spark, train)
+    feats, _ = cal.calibration_features(_first_windows(spark, ids), cal.materializer())
+    return feats.toPandas().set_index("unique_id")["sigma"]
+
+
+def test_series_without_a_positive_scale_use_the_median_scale(spark, caplog):
+    train = _train(n_series=4)
+    train.loc[train["unique_id"] == "s3", "y"] = 0.0  # an all-zero history: no seasonal-naive scale
+    with caplog.at_level("WARNING"):
+        sigma = _sigma(spark, train, ["s0", "s1", "s2", "s3"])
+    assert (sigma[["s0", "s1", "s2"]] > 0).all()
+    assert sigma["s3"] == pytest.approx(np.median(sigma[["s0", "s1", "s2"]]), abs=1e-12)
+    assert "1 series have no positive seasonal-naive scale" in caplog.text
+
+
+def test_a_scale_of_one_when_no_series_has_a_positive_scale(spark):
+    train = _train(n_series=2).assign(y=0.0)
+    np.testing.assert_array_equal(_sigma(spark, train, ["s0", "s1"]).to_numpy(), [1.0, 1.0])
+
+
 def test_native_map_falls_back_to_the_bounds_row_by_row(spark_session):
     """An all-NULL y_quantiles column (pre-created, or left by an earlier quantile_map run) must not hide the bounds."""
     schema = "uid string, y_quantiles map<string,array<double>>, y_lo_80 array<double>, y_hi_80 array<double>"

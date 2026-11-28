@@ -153,18 +153,6 @@ def classify_series(features: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def positive_sigma(sigma: np.ndarray):
-    """
-    Replaces non-positive or missing scales (e.g. all-zero history) by the median positive scale.
-    Returns: (np.ndarray, int): The scales and the number of series replaced.
-    """
-    sigma = np.asarray(sigma, dtype=float)
-    bad = ~(np.isfinite(sigma) & (sigma > 0))
-    if bad.all():
-        return np.ones_like(sigma), int(bad.sum())
-    return np.where(bad, np.median(sigma[~bad]), sigma), int(bad.sum())
-
-
 # --- Pools and the fit of one model (intervals.spark.merged_pools, pool_statistics, calibrate_model_spark) --------
 
 

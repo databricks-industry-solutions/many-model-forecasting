@@ -5,7 +5,7 @@ Tests cover:
   toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
   (method_by_model), clipping, and leave-one-window-out metrics
 - backtest_cubes: window alignment, dropped series, native bands and their fallbacks
-- The user group columns and the scale fallback
+- The user group columns
 - Unsupported settings
 - pool_horizon "auto": pools a series' horizon steps below the windows the widest level needs (39 at 95%)
 """
@@ -21,9 +21,7 @@ from mmf_sa.intervals.conformal import (
 from mmf_sa.intervals.features import group_columns
 from mmf_sa.exceptions import ConfigurationError
 
-from .calibration_reference import (
-    backtest_cubes, calibrate_model, positive_sigma,
-)
+from .calibration_reference import backtest_cubes, calibrate_model
 
 
 def _pi(**overrides):
@@ -309,13 +307,6 @@ def test_group_columns():
     assert group_columns(_pi()) == []
     assert group_columns(_pi(coverage={"group_col": "auto"})) == []
     assert group_columns(_pi(coverage={"group_col": ["store", "abc_class"]})) == ["store"]
-
-
-def test_positive_sigma():
-    sigma, n = positive_sigma(np.array([2.0, 0.0, np.nan, 4.0]))
-    np.testing.assert_array_equal(sigma, [2.0, 3.0, 3.0, 4.0])
-    assert n == 2
-    np.testing.assert_array_equal(positive_sigma(np.zeros(2))[0], [1.0, 1.0])
 
 
 def test_wis_and_scaled_ae_are_computed_from_the_level_metrics(cubes):
