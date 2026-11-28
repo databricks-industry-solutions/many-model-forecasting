@@ -5,7 +5,7 @@ method that the Spark path is checked against (test_calibration_spark.py, test_c
 golden tests check against the research notebook (test_calibration.py). Both paths share the math of
 mmf_sa.intervals.conformal (fit_plan, score_cubes, fit_from_statistics, window_bounds, the metrics); what is here is
 the rest, written once more in numpy: the backtest cubes, the features and classes, the pools and their statistics,
-the output rows and the application of the corrections.
+and the application of the corrections.
 
 Backtest values are cubes of shape (N series, W windows, H steps). The validation notebooks (tests/validation) import
 it too.
@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from mmf_sa.exceptions import ConfigurationError
-from mmf_sa.intervals.calibration_scoring import _add_intervals, _metric_name, median_corrections, FALLBACK_COLUMNS
+from mmf_sa.intervals.calibration_scoring import _add_intervals, median_corrections, FALLBACK_COLUMNS
 from mmf_sa.intervals.config import interval_levels, level_quantiles
 from mmf_sa.intervals.conformal import (
     MARGINAL_POOL, MEAN_ABS_REQUEST, OTHER_GROUP, SERIES_SCALE, conformal_rank, cqr_lower_from_statistics,
@@ -356,81 +356,6 @@ def _level_free_metrics(y, yhat, sigma, results: dict, levels, has_band: bool) -
     if has_band and all(results[lv]["native_metrics"] for lv in levels):
         out["native_wis"] = wis_from_metrics(scaled_ae, {lv: results[lv]["native_metrics"]["msis"] for lv in levels},
                                              levels)
-    return out
-
-
-# --- Output rows (the rows calibrate_model_spark writes) ----------------------------------------------------------
-
-
-def calibration_rows(model: str, series_col: str, ids, results: dict, features: pd.DataFrame, labels,
-                     n_windows: int, min_scores_per_group: int, clip_lower) -> pd.DataFrame:
-    """
-    calibration_output rows of one model: one row per series, step and level.
-    q_lo and q_hi are in units of sigma (or 1 for score "signed"; of the native half-width for CQR "scaled").
-    """
-    n = len(ids)
-    feats = features.loc[ids]
-    if labels is None:
-        pool = np.full(n, MARGINAL_POOL, dtype=object)
-    else:
-        pool = merge_small_groups(labels, n_windows, min_scores_per_group)
-    frames = []
-    for level, r in results.items():
-        h = r["q_lo"].shape[1]
-        pool_key = (np.full(n, MARGINAL_POOL, dtype=object) if r["target"] == "marginal"
-                    else np.full(n, "", dtype=object) if r["method"] == "native" else pool)
-        frames.append(pd.DataFrame({
-            "model": model,
-            "method": r["method"],
-            "score": r["score"],
-            "coverage_target": r["target"],
-            series_col: np.repeat(np.asarray(ids, dtype=object), h),
-            "pool_key": np.repeat(pool_key, h),
-            "step": np.tile(np.arange(1, h + 1), n),
-            "level": float(level),
-            "q_lo": r["q_lo"].ravel(),
-            "q_hi": r["q_hi"].ravel(),
-            "n_windows": n_windows,
-            "shrinkage_weight": r["shrinkage_weight"],
-            "infinite_bound": np.repeat(r["infinite"], h),
-            "clip_lower": clip_lower,
-            "sigma": np.repeat(feats["sigma"].to_numpy(dtype=float), h),
-            "abc_class": np.repeat(feats["abc_class"].to_numpy(dtype=object), h),
-            "xyz_class": np.repeat(feats["xyz_class"].to_numpy(dtype=object), h),
-            "sb_class": np.repeat(feats["sb_class"].to_numpy(dtype=object), h),
-        }))
-    return pd.concat(frames, ignore_index=True)
-
-
-def metric_rows(model: str, series_col: str, ids, dates, results: dict) -> pd.DataFrame:
-    """
-    Interval metric rows of one model for evaluation_output: one row per series, window and metric
-    (coverage_<L>, miss_lo_<L>, miss_hi_<L>, msis_<L>, width_<L>, computed leave-one-window-out, and native_* for the
-    native band). The level-free metrics (scaled_ae, wis, native_wis) are the same for every level, so they are
-    written once, from the first level.
-    """
-    n, w = dates.shape
-    frames = []
-    for level, r in results.items():
-        for native, metrics in ((False, r["metrics"]), (True, r["native_metrics"])):
-            for name, values in metrics.items():
-                frames.append(pd.DataFrame({
-                    series_col: np.repeat(np.asarray(ids, dtype=object), w),
-                    "backtest_window_start_date": dates.ravel(),
-                    "metric_name": _metric_name(name, level, native),
-                    "metric_value": values.ravel(),
-                }))
-    for name, values in (next(iter(results.values()))["level_free"].items() if results else []):
-        frames.append(pd.DataFrame({
-            series_col: np.repeat(np.asarray(ids, dtype=object), w),
-            "backtest_window_start_date": dates.ravel(),
-            "metric_name": name,
-            "metric_value": values.ravel(),
-        }))
-    if not frames:
-        return pd.DataFrame(columns=[series_col, "backtest_window_start_date", "metric_name", "metric_value"])
-    out = pd.concat(frames, ignore_index=True)
-    out["model"] = model
     return out
 
 

@@ -1,11 +1,11 @@
-"""Unit tests for one model's calibration and its output rows (prediction intervals).
+"""Unit tests for one model's calibration (prediction intervals), with the numpy reference.
 
 Tests cover:
 - calibrate_model: the default series target over one pool, the series_scale option (each series' scale shrunk
   toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
   (method_by_model), clipping, and leave-one-window-out metrics
 - backtest_cubes: window alignment, dropped series, native bands and their fallbacks
-- Group labels, scale fallback, and the calibration_output / metric row builders
+- Group labels and the scale fallback
 - Unsupported settings
 - pool_horizon "auto": pools a series' horizon steps below the windows the widest level needs (39 at 95%)
 """
@@ -22,7 +22,7 @@ from mmf_sa.intervals.features import group_columns
 from mmf_sa.exceptions import ConfigurationError
 
 from .calibration_reference import (
-    backtest_cubes, calibrate_model, calibration_rows, classify_series, group_labels, metric_rows, positive_sigma,
+    backtest_cubes, calibrate_model, classify_series, group_labels, positive_sigma,
 )
 
 
@@ -328,29 +328,6 @@ def test_positive_sigma():
     np.testing.assert_array_equal(sigma, [2.0, 3.0, 3.0, 4.0])
     assert n == 2
     np.testing.assert_array_equal(positive_sigma(np.zeros(2))[0], [1.0, 1.0])
-
-
-def test_output_rows(cubes):
-    y, yhat, sigma, labels, native = cubes
-    ids = np.array([f"s{i}" for i in range(30)], dtype=object)
-    feats = classify_series(pd.DataFrame(
-        {"sigma": sigma, "volume": np.arange(30.0) + 1, "cv": np.linspace(0.1, 3, 30), "adi": 1.0, "cv2": 0.1},
-        index=ids))
-    res = calibrate_model(y, yhat, sigma, _pi(**FORMER), labels=labels, native=native, clip_lower=0.0)
-    rows = calibration_rows("AutoETS", "uid", ids, res, feats, labels, 4, 1, 0.0)
-    assert len(rows) == 30 * 5 * 2
-    assert set(rows["method"]) == {"cqr"} and set(rows["pool_key"]) == {"A", "B"}
-    assert rows["step"].min() == 1 and rows["step"].max() == 5
-    first = rows[(rows["uid"] == "s0") & (rows["level"] == 80.0)].sort_values("step")
-    np.testing.assert_array_equal(first["q_hi"], res[80]["q_hi"][0])
-    dates = np.tile(pd.date_range("2024-01-01", periods=4, freq="7D").to_numpy(), (30, 1))
-    mrows = metric_rows("AutoETS", "uid", ids, dates, res)
-    names = {f"{p}{m}_{lv}" for p in ("", "native_") for m in ("coverage", "miss_lo", "miss_hi", "msis", "width")
-             for lv in (80, 95)}
-    assert set(mrows["metric_name"]) == names | {"scaled_ae", "wis", "native_wis"}
-    # Level-free metrics are written once per series and window, not once per level.
-    assert len(mrows) == 30 * 4 * (len(names) + 3)
-    assert mrows.groupby("metric_name").size().eq(30 * 4).all()
 
 
 def test_wis_and_scaled_ae_are_computed_from_the_level_metrics(cubes):

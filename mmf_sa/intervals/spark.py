@@ -190,7 +190,7 @@ def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: b
 def series_features(train: DataFrame, first_window: DataFrame, series_col: str, date_col: str, target: str,
                     season_length: int, periods: int, extra_cols=()) -> DataFrame:
     """
-    Per-series scale and classification features in Spark SQL, as intervals.features.series_features over the last
+    Per-series scale and classification features in Spark SQL, as calibration_reference.series_features over the last
     `periods` points before each series' first backtest window (missing target values count as 0).
     Parameters:
         train (DataFrame): series_col (string), date_col (timestamp), target (double) and extra_cols.

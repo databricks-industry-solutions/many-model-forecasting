@@ -7,6 +7,7 @@ Tests cover, against calibration_reference.calibrate_model on the same data:
 - small groups merged into __other__, infinite ranks, ties, dropped series, missing native quantiles
 - the M5 golden fixture with the default settings
 - Spark classification against calibration_reference.classify_series, with ties
+- the calibration_output and metric rows: columns, merged pools, counts
 
 These tests need Spark Python workers (PySpark >= 3.5 on Python <= 3.11 locally); they are skipped otherwise.
 """
@@ -236,6 +237,46 @@ def test_spark_golden_default_settings(spark):
     ids = np.array([f"s{i:03d}" for i in range(len(sigma))], dtype=object)
     _compare(spark, ids, g["Y_cal"], yhat, sigma, labels, native, _pi())
     _compare(spark, ids, g["Y_cal"], yhat, sigma, labels, native, _pi(**FORMER))
+
+
+@pytest.mark.parametrize("overrides, method, target, weight", [
+    (FORMER, "cqr", "group", None),
+    ({"method": "conformal", "coverage": {"target": "series", "group_col": "auto"}}, "conformal", "series", 4 / 14),
+])
+def test_spark_output_rows(spark, overrides, method, target, weight):
+    """The calibration_output and metric rows: columns, pools, counts, and level-free metrics written once."""
+    ids, y, yhat, sigma, labels, native = _data()
+    n, w, h = y.shape
+    # 30 scores per pool and step: C (2 series x 4 windows) is merged into __other__, A and B keep their pool.
+    pi = _pi(**{**overrides, "coverage": {**overrides["coverage"], "min_scores_per_group": 30}})
+    eval_sdf, feats = _frames(spark, ids, y, yhat, sigma, labels, native)
+    result, _ = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", "AutoETS", pi, 0.0,
+                                         cs.Materializer(spark, "default.pi_tmp"))
+    out = result.toPandas()
+    result.unpersist()
+    rows = out[out["kind"] == "calibration"]
+    assert len(rows) == n * h * 2
+    assert set(rows["model"]) == {"AutoETS"} and set(rows["method"]) == {method}
+    assert set(rows["coverage_target"]) == {target}
+    assert set(rows["level"]) == {80.0, 95.0} and set(rows["step"]) == set(range(1, h + 1))
+    expected_pool = np.where(labels == "C", "__other__", labels)
+    pools = rows.drop_duplicates("uid").set_index("uid")["pool_key"]
+    np.testing.assert_array_equal(pools.loc[ids].to_numpy(), expected_pool)
+    assert set(rows["n_windows"]) == {w} and set(rows["clip_lower"]) == {0.0}
+    if weight is None:
+        assert rows["shrinkage_weight"].isna().all()
+    else:
+        np.testing.assert_allclose(rows["shrinkage_weight"], weight)
+    np.testing.assert_allclose(rows.drop_duplicates("uid").set_index("uid")["sigma"].loc[ids], sigma)
+    assert (set(rows["abc_class"]), set(rows["xyz_class"]), set(rows["sb_class"])) == ({"A"}, {"X"}, {"smooth"})
+    assert set(rows["infinite_bound"]) <= {True, False}
+    metrics = out[out["kind"] == "metric"]
+    names = {f"{p}{m}_{lv}" for p in ("", "native_") for m in ("coverage", "miss_lo", "miss_hi", "msis", "width")
+             for lv in (80, 95)}
+    assert set(metrics["metric_name"]) == names | {"scaled_ae", "wis", "native_wis"}
+    assert set(metrics["model"]) == {"AutoETS"}
+    # Level-free metrics are written once per series and window, not once per level.
+    assert metrics.groupby("metric_name").size().eq(n * w).all()
 
 
 def test_spark_classes_match_pandas(spark):
