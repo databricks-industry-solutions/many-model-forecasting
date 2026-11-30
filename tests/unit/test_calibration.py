@@ -34,7 +34,7 @@ TOL = 1e-9
 def _pi(method="conformal", **coverage):
     """A resolved block with min_scores_per_group 1 (no group is merged) and the given coverage settings."""
     return resolve_prediction_intervals_conf(
-        {"enabled": True, "method": method, "coverage": {"min_scores_per_group": 1, **coverage}})
+        {"method": method, "coverage": {"min_scores_per_group": 1, **coverage}})
 
 
 def _fit(scores, level, labels=None, **coverage):
@@ -114,7 +114,14 @@ def test_rejects_non_finite_scores(scores):
 @pytest.mark.parametrize("key, value", [("cqr_score", "abs"), ("cqr_pool", "store"), ("cqr_tail_split", "upper")])
 def test_cqr_rejects_unknown_options(key, value):
     with pytest.raises(ConfigurationError, match=key):
-        resolve_prediction_intervals_conf({"enabled": True, key: value})
+        resolve_prediction_intervals_conf({key: value})
+
+
+def test_enabled_is_not_a_calibration_setting():
+    """calibrate_intervals always calibrates: enabled is a key of run_forecast's block only."""
+    assert "enabled" not in resolve_prediction_intervals_conf({})
+    with pytest.raises(ConfigurationError, match="Unknown key.*enabled"):
+        resolve_prediction_intervals_conf({"enabled": True})
 
 
 def test_resolve_clip_lower():
@@ -281,7 +288,7 @@ def test_golden_cqr(golden, W, level):
             if f"{variant}:{pool_name}" in CQR_REJECTED:
                 continue
             pi = resolve_prediction_intervals_conf({
-                "enabled": True, "method": "cqr", "cqr_score": score, "cqr_tail_split": tail_split, "cqr_pool": pool,
+                "method": "cqr", "cqr_score": score, "cqr_tail_split": tail_split, "cqr_pool": pool,
                 "coverage": {"min_scores_per_group": 1, "shrinkage_kappa": kappa or 10,
                              "group_col": None if pool == "marginal" else "auto"}})
             r = calibrate_model(golden["Y_cal"][:, -W:, :], yhat_cal[:, -W:, :], sigma, pi, labels=labels,

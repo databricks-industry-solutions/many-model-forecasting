@@ -162,7 +162,7 @@ CANDIDATES = {f"{how}_{weight}": (how, weight) for how in ("mean", "rms", "q80")
 
 
 def conf(**coverage):
-    return resolve_prediction_intervals_conf({"enabled": True, "method": "conformal", "levels": LEVELS,
+    return resolve_prediction_intervals_conf({"method": "conformal", "levels": LEVELS,
                                              "coverage": coverage})
 
 

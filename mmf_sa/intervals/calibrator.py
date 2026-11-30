@@ -548,8 +548,7 @@ def calibrate_intervals(
         use_case (str): Calibrate only the rows of this use case (the use_case column that run_forecast writes), when
             evaluation_output and scoring_output are shared by several use cases. Default: all rows. The output tables
             have no use_case column, so give each use case its own output_prefix.
-        settings (Dict[str, Any]): The calibration block, as the prediction_intervals block of run_forecast, resolved
-            by calibration_config (enabled is implied). Its keys:
+        settings (Dict[str, Any]): The calibration block, resolved by calibration_config. Its keys:
             levels: central levels in percent, default [80, 95]; or quantiles: quantile levels in central pairs, e.g.
                 [0.1, 0.5, 0.9], which replace levels.
             method: auto (CQR on native bands where available, else conformal), conformal, native (the band as is) or
@@ -574,7 +573,6 @@ def calibrate_intervals(
     if freq not in SEASON_LENGTH:
         raise ConfigurationError(f"calibrate_intervals: freq must be one of {', '.join(SEASON_LENGTH)}, got {freq!r}")
     block = dict(settings or {})
-    block["enabled"] = True
     conf = OmegaConf.create({
         "evaluation_output": evaluation_output, "scoring_output": scoring_output,
         "train_data": train_data if isinstance(train_data, str) else None,

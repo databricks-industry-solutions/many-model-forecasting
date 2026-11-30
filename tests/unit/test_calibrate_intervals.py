@@ -170,13 +170,13 @@ def test_pool_group_pools_per_abc_xyz_class(spark, forecast):
 
 
 def _calibrator(spark, levels=(80,)):
-    pi = resolve_prediction_intervals_conf({"enabled": True, "levels": list(levels)})
+    pi = resolve_prediction_intervals_conf({"levels": list(levels)})
     return IntervalCalibrator(spark, OmegaConf.create({"target": "y", "prediction_intervals": pi}),
                               train_data=pd.DataFrame())
 
 
 def _features_calibrator(spark, train, **coverage):
-    pi = resolve_prediction_intervals_conf({"enabled": True, "coverage": coverage})
+    pi = resolve_prediction_intervals_conf({"coverage": coverage})
     settings = OmegaConf.create({"group_id": "unique_id", "date_col": "ds", "target": "y", "freq": "D",
                                  "output_prefix": "default.pi_features", "prediction_intervals": pi})
     return IntervalCalibrator(spark, settings, train_data=train)
@@ -237,7 +237,7 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
     features = spark.createDataFrame(pd.DataFrame({"unique_id": calibrated + ["big"], "sigma": [1.0] * 4 + [100.0]}))
     train = _train(n_series=1).assign(unique_id="new")
     train["y"] = train["y"] * 100
-    pi = resolve_prediction_intervals_conf({"enabled": True, "levels": [80], "output_format": "lo_hi"})
+    pi = resolve_prediction_intervals_conf({"levels": [80], "output_format": "lo_hi"})
     settings = OmegaConf.create({"group_id": "unique_id", "date_col": "ds", "target": "y", "freq": "D",
                                  "scoring_output": sc_view, "output_prefix": prefix, "prediction_intervals": pi})
     try:
@@ -307,7 +307,7 @@ def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monke
     conf = OmegaConf.create({
         "evaluation_output": "unused", "scoring_output": "unused", "train_data": None, "output_prefix": prefix,
         "group_id": "uid", "date_col": "ds", "target": "y", "freq": "D", "models": None, "run_ids": None,
-        "prediction_intervals": resolve_prediction_intervals_conf({"enabled": True}),
+        "prediction_intervals": resolve_prediction_intervals_conf({}),
     })
     with caplog.at_level("ERROR"):
         out = IntervalCalibrator(spark_session, conf, train_data=pd.DataFrame()).run()
@@ -344,7 +344,7 @@ def test_settings_are_the_prediction_intervals_block(configured):
                               "cqr_pool": "series", "coverage": {"shrinkage_kappa": 20}})
     assert (pi.method, pi.output_format, pi.cqr_pool) == ("cqr", "lo_hi", "series")
     assert pi.method_by_model[NO_NATIVE] == "conformal"
-    assert pi.coverage.shrinkage_kappa == 20 and pi.enabled is True
+    assert pi.coverage.shrinkage_kappa == 20 and "enabled" not in pi
 
 
 def test_levels_and_quantiles_in_settings(configured):
@@ -398,7 +398,7 @@ def test_use_case_calibrates_only_the_rows_of_that_use_case(spark_session, monke
 
         conf = OmegaConf.create({"evaluation_output": ev_view, "scoring_output": sc_view, "group_id": "unique_id",
                                  "date_col": "ds", "target": "y", "use_case": "A",
-                                 "prediction_intervals": resolve_prediction_intervals_conf({"enabled": True})})
+                                 "prediction_intervals": resolve_prediction_intervals_conf({})})
         run_a = {"run_id": "run-a", "run_date": datetime(2024, 1, 2)}
         assert IntervalCalibrator(spark_session, conf, train_data=pd.DataFrame()).scoring_rows("M", run_a).count() == 2
         conf.use_case = "B"
@@ -461,7 +461,7 @@ def test_combined_wis_over_several_passes_is_wis_from_metrics(spark_session):
     rows += [(f"s{i}", date, "model", f"msis_{lv}", float(msis[lv][i])) for i in range(n) for lv in levels]
     sdf = spark_session.createDataFrame(rows, "uid string, window_date timestamp, model string, metric_name string, "
                                               "metric_value double")
-    pi = resolve_prediction_intervals_conf({"enabled": True, "levels": levels})
+    pi = resolve_prediction_intervals_conf({"levels": levels})
     cal = IntervalCalibrator(spark_session, OmegaConf.create({"group_id": "uid", "prediction_intervals": pi}),
                              train_data=pd.DataFrame())
     got = cal.combined_wis(sdf).toPandas().sort_values("uid")

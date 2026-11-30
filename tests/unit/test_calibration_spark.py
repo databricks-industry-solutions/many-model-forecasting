@@ -45,7 +45,7 @@ def spark(spark_session):
 
 
 def _pi(**overrides):
-    base = {"enabled": True, "coverage": {"min_scores_per_group": 1}}
+    base = {"coverage": {"min_scores_per_group": 1}}
     for k, v in overrides.items():
         if k == "coverage":
             base["coverage"].update(v)

@@ -1,5 +1,5 @@
-"""Configuration of the interval calibration: the calibration block, which is the `settings` of calibrate_intervals
-(enabled is implied). Its defaults and validation, and the interval method of each model. The `prediction_intervals`
+"""Configuration of the interval calibration: the calibration block, which is the `settings` of calibrate_intervals.
+Its defaults and validation, and the interval method of each model. The `prediction_intervals`
 block of run_forecast is mmf_sa.intervals.config. The level helpers (level_quantiles, central_levels, interval_levels)
 are those of mmf_sa.intervals.config.
 
@@ -14,10 +14,9 @@ from mmf_sa.exceptions import ConfigurationError
 from mmf_sa.intervals.config import _check_level, _is_number
 
 
-# Defaults of the `prediction_intervals` block. The shipped forecasting_conf_*.yaml files
-# carry the same block, with intervals disabled so that existing pipelines are unchanged.
+# Defaults of the calibration block, the `settings` of calibrate_intervals. run_forecast's own `prediction_intervals`
+# block (which has `enabled`) is mmf_sa.intervals.config.
 DEFAULT_PREDICTION_INTERVALS: Dict[str, Any] = {
-    "enabled": False,
     "levels": [80, 95],
     "quantiles": None,
     "method": "auto",
@@ -120,9 +119,6 @@ def resolve_prediction_intervals_conf(
     merged = OmegaConf.merge(OmegaConf.create(DEFAULT_PREDICTION_INTERVALS), OmegaConf.create(user))
     pi = OmegaConf.to_container(merged, resolve=True)
     cov = pi["coverage"]
-
-    if not isinstance(pi["enabled"], bool):
-        raise ConfigurationError(f"prediction_intervals.enabled must be a boolean, got {pi['enabled']!r}")
 
     # `quantiles`, when set, replaces `levels` (the shipped YAML always carries `levels`).
     if pi["quantiles"] is not None:
