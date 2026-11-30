@@ -152,17 +152,17 @@ def test_the_pooling_settings_are_checked_before_any_work(spark):
     kwargs = dict(train_data="pi_cal_train", evaluation_output=f"{PREFIX}_evaluation_output",
                   scoring_output=f"{PREFIX}_scoring_output")
     with pytest.raises(ConfigurationError, match="pool='group' needs group_col"):
-        calibrate_intervals(spark, settings={"pool": "group"}, **kwargs)
+        calibrate_intervals(spark, freq="D", settings={"pool": "group"}, **kwargs)
     with pytest.raises(ConfigurationError, match="pool='group' needs group_col"):
-        calibrate_intervals(spark, settings={"group_col": "auto"}, **kwargs)
+        calibrate_intervals(spark, freq="D", settings={"group_col": "auto"}, **kwargs)
     with pytest.raises(ConfigurationError, match="pool must be"):
-        calibrate_intervals(spark, settings={"pool": "series"}, **kwargs)
+        calibrate_intervals(spark, freq="D", settings={"pool": "series"}, **kwargs)
 
 
 def test_pool_group_pools_per_abc_xyz_class(spark, forecast):
     out = calibrate_intervals(spark, train_data="pi_cal_train", evaluation_output=f"{PREFIX}_evaluation_output",
                               scoring_output=f"{PREFIX}_scoring_output", output_prefix="default.pi_cal_grouped",
-                              models=[NATIVE, NO_NATIVE], settings={"pool": "group", "group_col": "auto"})
+                              models=[NATIVE, NO_NATIVE], freq="D", settings={"pool": "group", "group_col": "auto"})
     assert out["models"][NATIVE]["methods"]["80"] == "cqr/asymmetric/group"
     assert out["models"][NO_NATIVE]["methods"]["80"] == "conformal/signed_normalized/series"
     pools = spark.table("default.pi_cal_grouped_evaluation_output_calibration").select("pool_key").distinct().count()
@@ -333,7 +333,7 @@ def configured(monkeypatch):
 
     def resolve(**kwargs):
         calibrate_intervals(None, train_data=None, evaluation_output=f"{PREFIX}_evaluation_output",
-                            scoring_output=f"{PREFIX}_scoring_output", **kwargs)
+                            scoring_output=f"{PREFIX}_scoring_output", **{"freq": "D", **kwargs})
         return seen["pi"]
 
     return resolve
@@ -390,10 +390,11 @@ def test_use_case_calibrates_only_the_rows_of_that_use_case(spark_session, monke
     kwargs = dict(train_data=pd.DataFrame(), evaluation_output=ev_view, scoring_output=sc_view,
                   output_prefix=f"default.pi_uc_{uid}")
     try:
-        calibrate_intervals(spark_session, use_case="A", **kwargs)
+        calibrate_intervals(spark_session, freq="D", use_case="A", **kwargs)
         assert seen == [("M", "run-a", 2)]
         seen.clear()
-        calibrate_intervals(spark_session, **kwargs)  # no use_case: the latest run of the table, of either use case
+        # No use_case: the latest run of the table, of either use case.
+        calibrate_intervals(spark_session, freq="D", **kwargs)
         assert seen == [("M", "run-b", 3)]
 
         conf = OmegaConf.create({"evaluation_output": ev_view, "scoring_output": sc_view, "group_id": "unique_id",
@@ -411,6 +412,13 @@ def test_use_case_calibrates_only_the_rows_of_that_use_case(spark_session, monke
 def test_unsupported_freq_raises_before_any_work(configured):
     with pytest.raises(ConfigurationError, match="freq must be one of H, D, W, M"):
         configured(freq="Q")
+
+
+def test_freq_is_required():
+    """freq sets the season length of each series' scale: there is no default to fall back on silently."""
+    with pytest.raises(TypeError, match="freq"):
+        calibrate_intervals(None, train_data=None, evaluation_output=f"{PREFIX}_evaluation_output",
+                            scoring_output=f"{PREFIX}_scoring_output")
 
 
 def test_calibration_options_are_settings_not_keyword_arguments(configured):

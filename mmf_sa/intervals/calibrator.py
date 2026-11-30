@@ -523,7 +523,7 @@ def calibrate_intervals(
     group_id: str = "unique_id",
     date_col: str = "ds",
     target: str = "y",
-    freq: str = "D",
+    freq: str,
     output_prefix: Optional[str] = None,
     models: Optional[List[str]] = None,
     run_ids: Optional[Dict[str, str]] = None,
@@ -540,7 +540,9 @@ def calibrate_intervals(
         train_data: The training data of run_forecast (table name or DataFrame), for each series' scale.
         evaluation_output (str): The evaluation_output table of run_forecast (backtest rows).
         scoring_output (str): The scoring_output table of run_forecast (forecasts).
-        group_id, date_col, target, freq (str): As in run_forecast.
+        freq (str): The frequency of the data, H, D, W or M, as in run_forecast. Required: it sets the season length
+            of the seasonal-naive scale of each series (24, 7, 52 or 12) and the length of its history.
+        group_id, date_col, target (str): As in run_forecast.
         output_prefix (str): Prefix of the output tables. Default: evaluation_output without its
             "_evaluation_output" suffix, e.g. "cat.sch.uc" for "cat.sch.uc_evaluation_output".
         models (List[str]): Models to calibrate. Default: every model in evaluation_output.
