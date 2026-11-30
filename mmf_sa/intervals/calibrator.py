@@ -239,9 +239,11 @@ class IntervalCalibrator:
                     out["models"][model] = self.calibrate_one(model, runs[model], backtests[model], features,
                                                               clip_lower, materializer)
                 except Exception as err:
-                    # Its tables may already hold some of its rows of this run: the log says so.
-                    _logger.error(f"Calibration of {model} failed, its output tables may hold part of its rows for "
-                                  f"run {runs[model]['run_id']}; the other models continue: {repr(err)}", exc_info=err)
+                    # Its rows are written only once all are computed (calibrate_one): its tables hold part of them
+                    # only if one of the three writes itself failed.
+                    _logger.error(f"Calibration of {model} failed (run {runs[model]['run_id']}); its output tables "
+                                  "hold none of its rows unless one of their writes failed. The other models "
+                                  f"continue: {repr(err)}", exc_info=err)
                     out["models"][model] = {"run_id": runs[model]["run_id"], "methods": {},
                                             "error": repr(err)[:500]}
         finally:
@@ -311,7 +313,7 @@ class IntervalCalibrator:
         summary = {"run_id": run["run_id"], "methods": {}}
         backtest = materializer.cache(backtest)
         blocks = self.level_blocks(model, backtest)
-        results = []
+        results, staged = [], []
         try:
             for pi, rows in blocks:
                 try:
@@ -341,16 +343,30 @@ class IntervalCalibrator:
             if len(results) > 1:
                 metrics = metrics.filter(~col("metric_name").isin("wis", "native_wis"))
                 metrics = metrics.unionByName(self.combined_wis(metrics).select(*metric_cols))
-            self.write_calibration_output(cal, run)
-            self.write_interval_metrics(metrics, run)
+            # The three tables are written last, once all their rows are computed: a failure before then writes none
+            # of them, so that a calibration_date cannot have calibration rows without scoring intervals (they are
+            # separate Delta tables, written without a transaction across them). The calibration and metric rows are
+            # filters of the cached results; the scoring rows, computed from scoring_output in a Python step, are
+            # materialized here.
+            scoring, scales = self.scoring_intervals(model, run, cal, features, materializer)
+            if scales is not None:
+                staged.append(scales)
+            scoring = materializer.cache(scoring)
+            staged.append(scoring)
+            n_scoring = scoring.count()
             summary["coverage"] = {}
             for r in (metrics.filter(col("metric_name").rlike("^(native_)?coverage_"))
                       .groupBy("metric_name").agg(avg("metric_value").alias("v"))
                       .orderBy("metric_name").collect()):
                 summary["coverage"][r["metric_name"]] = round(float(r["v"]), 4)
                 print(f"{model} ({summary['methods']}): leave-one-window-out {r['metric_name']} {r['v']:.3f}")
-            summary["scoring_rows"] = self.write_scoring_intervals(model, run, cal, features)
+            self.write_calibration_output(cal, run)
+            self.write_interval_metrics(metrics, run)
+            self.append(scoring, self.table("scoring_output_intervals"))
+            summary["scoring_rows"] = n_scoring
         finally:
+            for df in staged:
+                materializer.uncache(df)
             for result in results:
                 materializer.uncache(result)
             materializer.uncache(backtest)
@@ -462,12 +478,14 @@ class IntervalCalibrator:
                  .join(calibration_spark.mode_by(first, "level", "score"), "level"))
         return median_corrections(stats.select(*FALLBACK_COLUMNS).toPandas())
 
-    def write_scoring_intervals(self, model: str, run: dict, cal: DataFrame, features: DataFrame) -> int:
+    def scoring_intervals(self, model: str, run: dict, cal: DataFrame, features: DataFrame, materializer):
         """
-        Applies the model's corrections to its forecasts in scoring_output and appends the calibrated interval
-        columns to scoring_output_intervals. The corrections are joined to the forecasts and applied per partition,
-        so nothing is collected to the driver except the per-level fallback corrections. Series without calibration
-        rows use the model's median correction with their own scale (fallback_scales). Returns the row count.
+        The model's forecasts in scoring_output with their calibrated interval columns, the rows of
+        scoring_output_intervals (not written: calibrate_one writes them with the other tables). The corrections are
+        joined to the forecasts and applied per partition, so nothing is collected to the driver except the per-level
+        fallback corrections. Series without calibration rows use the model's median correction with their own scale
+        (fallback_scales). Returns (DataFrame, scales): scales is cached by materializer, or None; the caller
+        releases it once the rows are written.
         """
         gid, target = self.settings.group_id, self.settings.target
         levels = interval_levels(self.pi)
@@ -483,7 +501,7 @@ class IntervalCalibrator:
         joined = sdf.join(wide, on=gid, how="left")
         scales = None
         if n_missing:
-            scales = self.fallback_scales(missing, features).cache()
+            scales = materializer.cache(self.fallback_scales(missing, features))
             n_scaled = scales.count()
             _logger.warning(f"{model}: {n_missing} series without calibration rows use the model's median correction "
                             f"with their own scale; {n_missing - n_scaled} of them, without a usable history, with "
@@ -504,14 +522,7 @@ class IntervalCalibrator:
                     batch.reset_index(drop=True), gid, target, levels, output_format, clip_lower, fallback)
                 yield out[names]
 
-        calibrated = self._run_columns(joined.mapInPandas(apply_batches, schema), run)
-        try:
-            self.append(calibrated, self.table("scoring_output_intervals"))
-        finally:
-            if scales is not None:
-                scales.unpersist()
-        return self.spark.table(self.table("scoring_output_intervals")).filter(
-            (col("model") == model) & (col("calibration_date") == lit(self.calibration_date))).count()
+        return self._run_columns(joined.mapInPandas(apply_batches, schema), run), scales
 
 
 def calibrate_intervals(

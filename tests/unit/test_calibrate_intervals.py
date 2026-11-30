@@ -241,9 +241,10 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
     settings = OmegaConf.create({"group_id": "unique_id", "date_col": "ds", "target": "y", "freq": "D",
                                  "scoring_output": sc_view, "output_prefix": prefix, "prediction_intervals": pi})
     try:
-        n = IntervalCalibrator(spark, settings, train_data=train).write_scoring_intervals("M", run, cal, features)
-        assert n == 7
-        out = spark.table(f"{prefix}_scoring_output_intervals").toPandas().set_index("unique_id")
+        calibrator = IntervalCalibrator(spark, settings, train_data=train)
+        rows, _ = calibrator.scoring_intervals("M", run, cal, features, calibrator.materializer())
+        out = rows.toPandas().set_index("unique_id")
+        assert len(out) == 7
         new_sigma = series_features(train["y"].to_numpy()[-365:], season_length=7)["sigma"]
         assert new_sigma > 50  # about 100 times the scale of the calibrated series
         for sid, sigma in [("s0", 1.0), ("big", 100.0), ("new", new_sigma), ("nohist", 1.0)]:
@@ -279,10 +280,11 @@ def _model_output(spark, model):
     return spark.createDataFrame([tuple(r.get(f.name) for f in schema.fields) for r in (cal, metric)], schema)
 
 
-def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monkeypatch, caplog):
+def _two_models(spark_session, monkeypatch, scoring=None):
     """
-    A failing write of one model is logged and recorded in its summary; the other model is still written. The
-    scoring intervals are stubbed (their inputs are a full run_forecast), the calibration and metric tables are real.
+    A calibrator of two models A and B whose calibration is stubbed (calibrate_model_spark returns one calibration row
+    and one metric row each), as are their scoring rows (scoring(self, model), by default one row per model: their
+    inputs are a full run_forecast). The three output tables are real.
     """
     prefix = f"default.pi_bug3_{uuid.uuid4().hex[:8]}"
     runs = {"A": {"run_id": "run-a", "run_date": datetime(2024, 1, 2), "metric_name": "rmse"},
@@ -295,7 +297,30 @@ def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monke
         backtest, 0.0))
     monkeypatch.setattr(calibration_spark, "calibrate_model_spark", lambda spark, rows, features, gid, model, pi,
                         clip_lower, materializer: (_model_output(spark, model), {"method": "conformal"}))
-    monkeypatch.setattr(IntervalCalibrator, "write_scoring_intervals", lambda self, model, run, cal, features: 1)
+    if scoring is None:
+        def scoring(self, model):
+            return self.spark.createDataFrame([("s0", model)], "uid string, model string")
+    monkeypatch.setattr(IntervalCalibrator, "scoring_intervals",
+                        lambda self, model, run, cal, features, materializer: (scoring(self, model), None))
+    conf = OmegaConf.create({
+        "evaluation_output": "unused", "scoring_output": "unused", "train_data": None, "output_prefix": prefix,
+        "group_id": "uid", "date_col": "ds", "target": "y", "freq": "D", "models": None, "run_ids": None,
+        "prediction_intervals": resolve_prediction_intervals_conf({}),
+    })
+    return IntervalCalibrator(spark_session, conf, train_data=pd.DataFrame())
+
+
+def _rows_by_model(spark_session, out):
+    tables = {name: out["tables"][key] for name, key in (("calibration", "calibration"),
+                                                          ("metrics", "interval_metrics"),
+                                                          ("scoring", "scoring_intervals"))}
+    return {name: sorted(r["model"] for r in spark_session.table(t).select("model").distinct().collect())
+            for name, t in tables.items()}
+
+
+def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monkeypatch, caplog):
+    """A failing write of one model is logged and recorded in its summary; the other model is still written."""
+    calibrator = _two_models(spark_session, monkeypatch)
     real_write = IntervalCalibrator.write_interval_metrics
 
     def failing_write(self, rows, run):
@@ -304,13 +329,8 @@ def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monke
         return real_write(self, rows, run)
 
     monkeypatch.setattr(IntervalCalibrator, "write_interval_metrics", failing_write)
-    conf = OmegaConf.create({
-        "evaluation_output": "unused", "scoring_output": "unused", "train_data": None, "output_prefix": prefix,
-        "group_id": "uid", "date_col": "ds", "target": "y", "freq": "D", "models": None, "run_ids": None,
-        "prediction_intervals": resolve_prediction_intervals_conf({}),
-    })
     with caplog.at_level("ERROR"):
-        out = IntervalCalibrator(spark_session, conf, train_data=pd.DataFrame()).run()
+        out = calibrator.run()
 
     assert "metrics table is locked" in out["models"]["A"]["error"]
     assert "error" not in out["models"]["B"] and out["models"]["B"]["run_id"] == "run-b"
@@ -319,6 +339,27 @@ def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monke
     assert [r["run_id"] for r in written] == ["run-b"]
     assert spark_session.table(out["tables"]["calibration"]).filter(F.col("model") == "B").count() == 1
 
+
+def test_a_model_whose_scoring_fails_writes_none_of_its_tables(spark_session, monkeypatch, caplog):
+    """
+    The scoring rows of A fail when they are computed (in a Python worker, as a real failure would): A's calibration
+    and metric rows are not written either, so that no calibration_date has calibration rows without scoring
+    intervals. B is written in full.
+    """
+    def fail(batches):
+        for _ in batches:
+            raise RuntimeError("scoring_output is unreadable")
+        yield from ()
+
+    def scoring(self, model):
+        rows = self.spark.createDataFrame([("s0", model)], "uid string, model string")
+        return rows.mapInPandas(fail, rows.schema) if model == "A" else rows
+
+    with caplog.at_level("ERROR"):
+        out = _two_models(spark_session, monkeypatch, scoring).run()
+    assert "scoring_output is unreadable" in out["models"]["A"]["error"]
+    assert "error" not in out["models"]["B"] and out["models"]["B"]["scoring_rows"] == 1
+    assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
 
 @pytest.fixture
 def configured(monkeypatch):
