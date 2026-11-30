@@ -75,6 +75,11 @@ def correction_column(level_index: int, field: str) -> str:
 
 CORRECTION_FIELDS = ("q_lo", "q_hi", "sigma", "method", "score")
 
+# Column of a forecast batch with the own scale of a series without calibration rows
+# (IntervalCalibrator.fallback_scales): its fallback correction uses it instead of the median sigma. Null when the
+# series has no usable scale.
+FALLBACK_SIGMA_COLUMN = "_corr_fallback_sigma"
+
 
 def nest_bounds(level_bounds: dict, median: np.ndarray = None) -> dict:
     """
@@ -97,10 +102,12 @@ def nest_bounds(level_bounds: dict, median: np.ndarray = None) -> dict:
 
 
 def _add_intervals(forecasts: pd.DataFrame, corrections, series_col: str, target: str, levels, output_format: str,
-                   clip_lower, fallback: dict):
+                   clip_lower, fallback: dict, fallback_sigma=None):
     """
     Shared loop of apply_joined_corrections and its reference (calibration_reference.apply_calibration).
-    corrections(i, sid, level) returns the series' correction dict for a level, or None.
+    corrections(i, sid, level) returns the series' correction dict for a level, or None. A series without one uses the
+    fallback correction of the level, with its own scale fallback_sigma[i] when that is positive (else the fallback's
+    median sigma): the median q is in units of sigma, the scale is the series'.
     """
     out = forecasts.drop(columns=["forecast_quantiles"], errors="ignore")
     out = out[[c for c in out.columns if not str(c).startswith("_corr")]].copy()
@@ -121,6 +128,9 @@ def _add_intervals(forecasts: pd.DataFrame, corrections, series_col: str, target
             corr = corrections(i, sid, lv)
             if corr is None:
                 corr, used_fallback = fallback.get(float(lv)), True
+                own = None if fallback_sigma is None else fallback_sigma[i]
+                if corr is not None and own is not None and not pd.isna(own) and own > 0:
+                    corr = {**corr, "sigma": float(own)}
             b = series_bounds(yhat, native, corr, lv, clip_lower) if corr is not None else None
             if b is None:
                 missing = True
@@ -161,7 +171,8 @@ def apply_joined_corrections(batch: pd.DataFrame, series_col: str, target: str, 
     correction_column(i, field) columns (level i of sorted levels; null when the series has no calibration).
     Runs in mapInPandas at scoring time, so that nothing is collected to the driver.
     Parameters:
-        fallback (dict): level -> correction dict used for series without calibration (median_corrections).
+        fallback (dict): level -> correction dict used for series without calibration (median_corrections). A series
+            with its own scale in FALLBACK_SIGMA_COLUMN uses it instead of the fallback's median sigma.
     Returns: (pd.DataFrame, dict): As apply_calibration; the correction columns are dropped.
     """
     levels = sorted(levels)
@@ -180,7 +191,9 @@ def apply_joined_corrections(batch: pd.DataFrame, series_col: str, target: str, 
                 "sigma": float(cols[(j, "sigma")][i]), "method": cols[(j, "method")][i],
                 "score": cols[(j, "score")][i]}
 
-    return _add_intervals(batch, corrections, series_col, target, levels, output_format, clip_lower, fallback)
+    fallback_sigma = batch[FALLBACK_SIGMA_COLUMN].to_numpy() if FALLBACK_SIGMA_COLUMN in batch.columns else None
+    return _add_intervals(batch, corrections, series_col, target, levels, output_format, clip_lower, fallback,
+                          fallback_sigma)
 
 
 def median_corrections(stats: pd.DataFrame) -> dict:

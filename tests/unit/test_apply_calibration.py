@@ -17,7 +17,8 @@ from omegaconf import OmegaConf
 from mmf_sa import Forecaster
 from mmf_sa.intervals.quantiles import QUANTILE_COLUMN_PREFIX
 from mmf_sa.intervals.calibration_scoring import (
-    CORRECTION_FIELDS, apply_joined_corrections, correction_column, median_corrections, nest_bounds,
+    CORRECTION_FIELDS, FALLBACK_SIGMA_COLUMN, apply_joined_corrections, correction_column, median_corrections,
+    nest_bounds,
 )
 from mmf_sa.intervals.scoring import interval_columns
 from mmf_sa.models.statsforecast.StatsFcForecastingPipeline import StatsFcAutoETS
@@ -214,6 +215,37 @@ def test_joined_corrections_match_reference(method, score, native):
         assert a.keys() == b.keys()
         for k in a:
             np.testing.assert_allclose(a[k], b[k])
+
+
+@pytest.mark.parametrize("own, scale", [(50.0, 50.0), (None, 0.5), (float("nan"), 0.5), (0.0, 0.5)])
+def test_a_series_without_calibration_uses_the_median_q_with_its_own_scale(own, scale):
+    """Series "b" has no rows: the median q (in units of sigma) times its own scale, or the median sigma without one."""
+    rows = _cal_rows("conformal", "signed_normalized", series=("a",), q_lo=-1.0, q_hi=2.0, sigma=0.5)
+    fallback = median_corrections(pd.DataFrame([
+        {"level": 80.0, "step": step, "q_lo": -1.0 * step, "q_hi": 2.0 * step, "sigma": 0.5,
+         "method": "conformal", "score": "signed_normalized"} for step in range(1, H + 1)]))
+    batch = _joined(rows, _forecasts(), [80])
+    batch[FALLBACK_SIGMA_COLUMN] = [None, own]
+    got, stats = apply_joined_corrections(batch, "uid", "y", [80], "both", None, fallback)
+    assert stats == {"fallback": 1, "null": 0}
+    assert FALLBACK_SIGMA_COLUMN not in got.columns
+    steps = np.arange(1, H + 1)
+    np.testing.assert_allclose(got.loc[1, "y_lo_80"], 0.2 - scale * steps)
+    np.testing.assert_allclose(got.loc[1, "y_hi_80"], 0.2 + scale * 2 * steps)
+    np.testing.assert_allclose(got.loc[0, "y_hi_80"], np.array([1.0, 2.0, 3.0]) + 0.5 * 2 * steps)  # "a": its own rows
+
+
+def test_a_cqr_series_without_calibration_uses_its_own_scale():
+    rows = _cal_rows("cqr", "asymmetric", series=("a",), q_lo=0.5, q_hi=1.0, sigma=0.5)
+    fallback = median_corrections(pd.DataFrame([
+        {"level": 80.0, "step": step, "q_lo": 0.5 * step, "q_hi": 1.0 * step, "sigma": 0.5, "method": "cqr",
+         "score": "asymmetric"} for step in range(1, H + 1)]))
+    batch = _joined(rows, _forecasts(_native()), [80])
+    batch[FALLBACK_SIGMA_COLUMN] = [None, 10.0]
+    got, _ = apply_joined_corrections(batch, "uid", "y", [80], "both", None, fallback)
+    steps = np.arange(1, H + 1)
+    np.testing.assert_allclose(got.loc[1, "y_lo_80"], np.array([0.5, 1.0, 2.0]) - 10.0 * 0.5 * steps)  # lo - sigma q_lo
+    np.testing.assert_allclose(got.loc[1, "y_hi_80"], np.array([2.0, 3.0, 4.0]) + 10.0 * 1.0 * steps)  # hi + sigma q_hi
 
 
 def test_nest_bounds_widens_each_level_to_contain_the_narrower_one():

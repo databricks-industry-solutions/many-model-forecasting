@@ -214,6 +214,45 @@ def test_a_scale_of_one_when_no_series_has_a_positive_scale(spark):
     np.testing.assert_array_equal(_sigma(spark, train, ["s0", "s1"]).to_numpy(), [1.0, 1.0])
 
 
+def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark):
+    """
+    The fallback correction (the model's median q, in units of sigma) uses each series' own scale: "big" (backtest
+    rows, dropped from the calibration) has sigma 100 in the features; "new" (no backtest rows) has its scale
+    computed from train_data; "nohist" (no training rows) uses the median sigma of the calibrated series.
+    """
+    from .calibration_reference import series_features
+    uid = uuid.uuid4().hex[:8]
+    sc_view, prefix = f"pi_fb_sc_{uid}", f"default.pi_fb_{uid}"
+    calibrated = ["s0", "s1", "s2", "s3"]
+    run = {"run_id": "r", "run_date": datetime(2024, 4, 1)}
+    ds = datetime(2024, 4, 8)
+    sc = [(sid, ds, [10.0, 10.0, 10.0], "M", "r", run["run_date"]) for sid in calibrated + ["big", "new", "nohist"]]
+    spark.createDataFrame(sc, "unique_id string, ds timestamp, y array<double>, model string, run_id string, "
+                              "run_date timestamp").createOrReplaceTempView(sc_view)
+    cal = spark.createDataFrame(pd.DataFrame([
+        {"unique_id": sid, "level": 80.0, "step": step, "q_lo": -1.0, "q_hi": 1.0, "sigma": 1.0, "method": "conformal",
+         "score": "signed_normalized", "clip_lower": None} for sid in calibrated for step in (1, 2, 3)]),
+        "unique_id string, level double, step int, q_lo double, q_hi double, sigma double, method string, "
+        "score string, clip_lower double")
+    features = spark.createDataFrame(pd.DataFrame({"unique_id": calibrated + ["big"], "sigma": [1.0] * 4 + [100.0]}))
+    train = _train(n_series=1).assign(unique_id="new")
+    train["y"] = train["y"] * 100
+    pi = resolve_prediction_intervals_conf({"enabled": True, "levels": [80], "output_format": "lo_hi"})
+    settings = OmegaConf.create({"group_id": "unique_id", "date_col": "ds", "target": "y", "freq": "D",
+                                 "scoring_output": sc_view, "output_prefix": prefix, "prediction_intervals": pi})
+    try:
+        n = IntervalCalibrator(spark, settings, train_data=train).write_scoring_intervals("M", run, cal, features)
+        assert n == 7
+        out = spark.table(f"{prefix}_scoring_output_intervals").toPandas().set_index("unique_id")
+        new_sigma = series_features(train["y"].to_numpy()[-365:], season_length=7)["sigma"]
+        assert new_sigma > 50  # about 100 times the scale of the calibrated series
+        for sid, sigma in [("s0", 1.0), ("big", 100.0), ("new", new_sigma), ("nohist", 1.0)]:
+            np.testing.assert_allclose(out.loc[sid, "y_lo_80"], [10.0 - sigma] * 3, rtol=1e-12, err_msg=sid)
+            np.testing.assert_allclose(out.loc[sid, "y_hi_80"], [10.0 + sigma] * 3, rtol=1e-12, err_msg=sid)
+    finally:
+        spark.catalog.dropTempView(sc_view)
+
+
 def test_native_map_falls_back_to_the_bounds_row_by_row(spark_session):
     """An all-NULL y_quantiles column (pre-created, or left by an earlier quantile_map run) must not hide the bounds."""
     schema = "uid string, y_quantiles map<string,array<double>>, y_lo_80 array<double>, y_hi_80 array<double>"
@@ -256,7 +295,7 @@ def test_a_model_whose_write_fails_does_not_stop_the_others(spark_session, monke
         backtest, 0.0))
     monkeypatch.setattr(calibration_spark, "calibrate_model_spark", lambda spark, rows, features, gid, model, pi,
                         clip_lower, materializer: (_model_output(spark, model), {"method": "conformal"}))
-    monkeypatch.setattr(IntervalCalibrator, "write_scoring_intervals", lambda self, model, run, cal: 1)
+    monkeypatch.setattr(IntervalCalibrator, "write_scoring_intervals", lambda self, model, run, cal, features: 1)
     real_write = IntervalCalibrator.write_interval_metrics
 
     def failing_write(self, rows, run):

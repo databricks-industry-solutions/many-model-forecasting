@@ -447,6 +447,11 @@ forecast (season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data) over
 backtest window. Series with a zero scale (e.g. all zeros) use the median scale of the others. Scores of different
 series are then comparable, and can be pooled.
 
+A forecast series without calibration rows (dropped from the calibration for incomplete or non-finite backtest windows,
+or absent from the backtest) gets the model's median correction per level and step, which is in units of sigma, times
+its own scale: from its backtest history if it has one, else over its last points of `train_data`. Only a series with
+no usable history uses the median scale.
+
 #### Conformal intervals (models without native intervals)
 
 - **Scores.** e = (y - yhat) / sigma_i for every series, backtest window and horizon step (`score: signed_normalized`;

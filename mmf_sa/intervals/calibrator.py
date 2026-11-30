@@ -16,7 +16,7 @@ from pyspark.sql.functions import (
     array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
     min, row_number, struct, sum as sum_, to_timestamp, when,
 )
-from pyspark.sql.types import ArrayType, DoubleType, MapType, StringType, StructField, StructType
+from pyspark.sql.types import ArrayType, DoubleType, MapType, StringType, StructField, StructType, TimestampType
 from pyspark.sql.window import Window
 
 from mmf_sa.exceptions import ConfigurationError
@@ -25,7 +25,8 @@ from mmf_sa.intervals.calibration_config import (
     check_supported, model_method, resolve_clip_lower, resolve_prediction_intervals_conf,
 )
 from mmf_sa.intervals.calibration_scoring import (
-    CORRECTION_FIELDS, FALLBACK_COLUMNS, _metric_name, apply_joined_corrections, correction_column, median_corrections,
+    CORRECTION_FIELDS, FALLBACK_COLUMNS, FALLBACK_SIGMA_COLUMN, _metric_name, apply_joined_corrections,
+    correction_column, median_corrections,
 )
 from mmf_sa.intervals.config import interval_levels, level_quantiles
 from mmf_sa.intervals.conformal import wis_weights
@@ -149,8 +150,7 @@ class IntervalCalibrator:
             raise ConfigurationError(f"prediction_intervals.coverage.group_col: column(s) {missing} "
                                      "not found in train_data")
         min_target = train.agg(min(col(target))).collect()[0][0]
-        train = train.select(col(gid).cast(StringType()).alias(gid), to_timestamp(col(date_col)).alias(date_col),
-                             col(target).cast(DoubleType()).alias(target), *extra_cols)
+        train = self.feature_train(train, extra_cols)
         windows = first_window.withColumnRenamed("backtest_window_start_date", "_first_window")
         feats = materializer.cache(calibration_spark.series_features(
             train, windows, gid, date_col, target, SEASON_LENGTH[freq],
@@ -168,6 +168,36 @@ class IntervalCalibrator:
         classified.count()
         materializer.uncache(cached)
         return classified, 0.0 if min_target is None else float(min_target)
+
+    def feature_train(self, train: DataFrame, extra_cols=()) -> DataFrame:
+        """train_data with the columns spark.series_features reads: series id (string), date, target, extra_cols."""
+        gid, date_col, target = self.settings.group_id, self.settings.date_col, self.settings.target
+        return train.select(col(gid).cast(StringType()).alias(gid), to_timestamp(col(date_col)).alias(date_col),
+                            col(target).cast(DoubleType()).alias(target), *extra_cols)
+
+    def fallback_scales(self, ids: DataFrame, features: DataFrame) -> DataFrame:
+        """
+        Own scale (FALLBACK_SIGMA_COLUMN) of series without calibration rows, for their fallback corrections: the sigma
+        of features for series with backtest rows that were dropped from the calibration, else the seasonal-naive
+        scale over the last FEATURE_PERIODS points of train_data, as calibration_features computes it. These series
+        are not classified, so that they cannot change the classes, and the pools, of the calibrated ones. Series
+        without a positive scale are left out: they use the median sigma of the fallback corrections.
+        Parameters:
+            ids (DataFrame): Series ids (string) without calibration rows.
+            features (DataFrame): The features of calibration_features.
+        """
+        gid, date_col, target, freq = (self.settings.group_id, self.settings.date_col, self.settings.target,
+                                       self.settings.freq)
+        own = ids.join(features.select(gid, col("sigma").alias(FALLBACK_SIGMA_COLUMN)), on=gid, how="inner")
+        rest = ids.join(features.select(gid), on=gid, how="left_anti")
+        train = self.feature_train(self.train()).join(rest, on=gid, how="left_semi")
+        # No backtest window: the history is the series' last FEATURE_PERIODS points.
+        end = rest.withColumn("_first_window", lit("9999-12-31").cast(TimestampType()))
+        computed = calibration_spark.series_features(train, end, gid, date_col, target, SEASON_LENGTH[freq],
+                                                     FEATURE_PERIODS[freq])
+        scales = own.unionByName(computed.select(gid, col("sigma").alias(FALLBACK_SIGMA_COLUMN)))
+        s = col(FALLBACK_SIGMA_COLUMN)
+        return scales.filter(s.isNotNull() & ~isnan(s) & (s > 0))
 
     def run(self) -> Dict[str, Any]:
         """
@@ -319,7 +349,7 @@ class IntervalCalibrator:
                       .orderBy("metric_name").collect()):
                 summary["coverage"][r["metric_name"]] = round(float(r["v"]), 4)
                 print(f"{model} ({summary['methods']}): leave-one-window-out {r['metric_name']} {r['v']:.3f}")
-            summary["scoring_rows"] = self.write_scoring_intervals(model, run, cal)
+            summary["scoring_rows"] = self.write_scoring_intervals(model, run, cal, features)
         finally:
             for result in results:
                 materializer.uncache(result)
@@ -432,11 +462,12 @@ class IntervalCalibrator:
                  .join(calibration_spark.mode_by(first, "level", "score"), "level"))
         return median_corrections(stats.select(*FALLBACK_COLUMNS).toPandas())
 
-    def write_scoring_intervals(self, model: str, run: dict, cal: DataFrame) -> int:
+    def write_scoring_intervals(self, model: str, run: dict, cal: DataFrame, features: DataFrame) -> int:
         """
         Applies the model's corrections to its forecasts in scoring_output and appends the calibrated interval
         columns to scoring_output_intervals. The corrections are joined to the forecasts and applied per partition,
-        so nothing is collected to the driver except the per-level fallback corrections. Returns the row count.
+        so nothing is collected to the driver except the per-level fallback corrections. Series without calibration
+        rows use the model's median correction with their own scale (fallback_scales). Returns the row count.
         """
         gid, target = self.settings.group_id, self.settings.target
         levels = interval_levels(self.pi)
@@ -447,11 +478,17 @@ class IntervalCalibrator:
                     .limit(1).collect())
         clip_lower = float(clip_row[0][0]) if clip_row else None
         wide = self.wide_corrections(cal, levels)
-        n_missing = sdf.select(gid).join(wide.select(gid), on=gid, how="left_anti").count()
-        if n_missing:
-            _logger.warning(f"{model}: {n_missing} series without calibration rows use the model's "
-                            "median correction.")
+        missing = sdf.select(gid).distinct().join(wide.select(gid), on=gid, how="left_anti")
+        n_missing = missing.count()
         joined = sdf.join(wide, on=gid, how="left")
+        scales = None
+        if n_missing:
+            scales = self.fallback_scales(missing, features).cache()
+            n_scaled = scales.count()
+            _logger.warning(f"{model}: {n_missing} series without calibration rows use the model's median correction "
+                            f"with their own scale; {n_missing - n_scaled} of them, without a usable history, with "
+                            "the median scale.")
+            joined = joined.join(scales, on=gid, how="left")
 
         fields = [f for f in sdf.schema.fields if f.name != NATIVE_FIELD]
         for name in interval_columns(target, levels, output_format):
@@ -468,7 +505,11 @@ class IntervalCalibrator:
                 yield out[names]
 
         calibrated = self._run_columns(joined.mapInPandas(apply_batches, schema), run)
-        self.append(calibrated, self.table("scoring_output_intervals"))
+        try:
+            self.append(calibrated, self.table("scoring_output_intervals"))
+        finally:
+            if scales is not None:
+                scales.unpersist()
         return self.spark.table(self.table("scoring_output_intervals")).filter(
             (col("model") == model) & (col("calibration_date") == lit(self.calibration_date))).count()
 
