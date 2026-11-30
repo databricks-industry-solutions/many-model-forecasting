@@ -52,7 +52,6 @@ dbutils.library.restartPython()
 import io
 import json
 import pathlib
-import sys
 import time
 import urllib.request
 import zipfile
@@ -62,17 +61,28 @@ import pandas as pd
 from pyspark.sql import functions as F
 
 from mmf_sa import calibrate_intervals, run_forecast
-
-# The numpy reference of the calibration is in the test package (tests/unit/calibration_reference.py), not in mmf_sa:
-# run this notebook from a checkout of the repository (e.g. a Git folder), whose root is two levels up.
-sys.path.insert(0, str(pathlib.Path.cwd().parents[1]))
-from tests.unit.calibration_reference import backtest_cubes  # noqa: E402
+from mmf_sa.intervals import spark as calibration_spark
 
 DATASET = dbutils.widgets.get("dataset")
 N_SERIES, W = int(dbutils.widgets.get("n_series")), int(dbutils.widgets.get("windows"))
 SEED, N_BOOT = int(dbutils.widgets.get("seed")), int(dbutils.widgets.get("bootstrap"))
 CATALOG, SCHEMA = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 REUSE = dbutils.widgets.get("reuse").strip().lower() == "true"
+
+
+def backtest_arrays(rows):
+    """
+    Series ids (N,), actuals and forecasts (N, W, H) of one model's evaluation_output rows (one metric), aligned by
+    spark.long_backtest as calibrate_intervals aligns them: each series' last W windows, incomplete or non-finite
+    series dropped.
+    """
+    rows = rows.withColumn("unique_id", F.col("unique_id").cast("string"))
+    long, w, h, _, _ = calibration_spark.long_backtest(rows, "unique_id", (), False)
+    pdf = long.select("unique_id", "window", "step", "y", "yhat").toPandas()
+    pdf = pdf.sort_values(["unique_id", "window", "step"])
+    ids = pdf["unique_id"].drop_duplicates().to_numpy(dtype=object)
+    y, yhat = (pdf[c].to_numpy(dtype=float).reshape(len(ids), w, h) for c in ("y", "yhat"))
+    return ids, y, yhat
 PREFIX = f"{CATALOG}.{SCHEMA}.pi_cov_{DATASET}_w{W}_s{SEED}"
 USER = spark.sql("select current_user() as user").collect()[0]["user"]
 LEVELS = [80, 95]
@@ -515,13 +525,13 @@ def ff_frames():
     absolute errors (conformal_error: yhat +- q_L; conformal_distribution: quantiles of yhat +- e), np.quantile."""
     ev = spark.table(f"{PREFIX}_evaluation_output").filter(
         (F.col("run_id") == run_id) & (F.col("metric_name") == "smape")).select(
-        "unique_id", "model", "backtest_window_start_date", "forecast", "actual").toPandas()
+        "unique_id", "model", "backtest_window_start_date", "forecast", "actual")
     out = {}
-    for model, rows in ev.groupby("model"):
-        cubes = backtest_cubes(rows, "unique_id")
-        keep = [i for i, u in enumerate(cubes["ids"]) if (model, u) in point.index]
-        ids = np.asarray(cubes["ids"], dtype=object)[keep]
-        e = np.abs(cubes["y"][keep] - cubes["yhat"][keep])  # (N, W, H)
+    for model in sorted(r["model"] for r in ev.select("model").distinct().collect()):
+        cube_ids, cube_y, cube_yhat = backtest_arrays(ev.filter(F.col("model") == model))
+        keep = [i for i, u in enumerate(cube_ids) if (model, u) in point.index]
+        ids = cube_ids[keep]
+        e = np.abs(cube_y[keep] - cube_yhat[keep])  # (N, W, H)
         yhat = np.stack([np.asarray(point.loc[(model, u)], dtype=float) for u in ids])
         for n_windows in sorted({2, e.shape[1]}):
             sub_e = e[:, -n_windows:, :]

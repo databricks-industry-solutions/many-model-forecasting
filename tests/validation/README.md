@@ -2,9 +2,9 @@
 
 End-to-end validation of the native and calibrated prediction intervals on Databricks. These are Databricks notebooks (source
 format), run as one-off jobs on a workspace; they install `mmf_sa` from the branch named in their requirements. They
-are not part of the unit test suite. `pi_calibration_coverage.py` and `pi_scale_candidates.py` also import the numpy
-reference of the calibration (`tests/unit/calibration_reference.py`), which is not in `mmf_sa`: run them from a checkout
-of the repository, e.g. a Git folder.
+are not part of the unit test suite. `pi_scale_candidates.py` also imports the numpy reference of the calibration
+(`tests/unit/calibration_reference.py`), which is not in `mmf_sa`: run it from a checkout of the repository, e.g. a Git
+folder.
 
 | Notebook | What it checks |
 |---|---|

@@ -4,13 +4,11 @@ Tests cover:
 - calibrate_model: the default series target over one pool, the series_scale option (each series' scale shrunk
   toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
   (method_by_model), clipping, and leave-one-window-out metrics
-- backtest_cubes: window alignment, dropped series, native bands and their fallbacks
 - The user group columns
 - Unsupported settings
 - pool_horizon "auto": pools a series' horizon steps below the windows the widest level needs (39 at 95%)
 """
 import numpy as np
-import pandas as pd
 import pytest
 from omegaconf import OmegaConf
 
@@ -21,7 +19,7 @@ from mmf_sa.intervals.conformal import (
 from mmf_sa.intervals.features import group_columns
 from mmf_sa.exceptions import ConfigurationError
 
-from .calibration_reference import backtest_cubes, calibrate_model
+from .calibration_reference import calibrate_model
 
 
 def _pi(**overrides):
@@ -251,55 +249,6 @@ def test_pooling_names_map_to_the_internal_settings(overrides, cqr_pool, group_c
     pi = OmegaConf.to_container(resolve_prediction_intervals_conf(overrides))
     assert (pi["cqr_pool"], pi["coverage"]["group_col"]) == (cqr_pool, group_col)
     assert "pool" not in pi and "group_col" not in pi
-
-
-def _eval_rows():
-    dates = pd.to_datetime(["2024-01-01", "2024-01-08", "2024-01-15"])
-    rows = []
-    for sid, n_windows in (("a", 3), ("b", 3), ("c", 2)):
-        for d in dates[-n_windows:]:
-            f = np.array([1.0, 2.0]) + (sid == "b")
-            rows.append({"uid": sid, "backtest_window_start_date": d, "forecast": f, "actual": f + 0.5,
-                         "forecast_quantiles": {"0.1": f - 1, "0.9": f + 1, "0.5": f}})
-    frame = pd.DataFrame(rows)
-    # Series "b" has a missing 95% key everywhere and its last window as (key, value) pairs.
-    frame.at[5, "forecast_quantiles"] = [("0.1", [1.0, 2.0]), ("0.9", [3.0, 4.0])]
-    return frame
-
-
-def test_backtest_cubes():
-    out = backtest_cubes(_eval_rows(), "uid", levels=(80, 95))
-    assert list(out["ids"]) == ["a", "b"]
-    assert out["dropped"] == 1  # "c" has 2 windows instead of 3
-    assert out["y"].shape == out["yhat"].shape == (2, 3, 2)
-    assert out["dates"].shape == (2, 3)
-    lo80, hi80 = out["native"][80]
-    np.testing.assert_array_equal(lo80[0, 0], [0.0, 1.0])
-    np.testing.assert_array_equal(hi80[1, 2], [3.0, 4.0])  # read from the pair list
-    lo95, hi95 = out["native"][95]
-    np.testing.assert_array_equal(lo95, out["yhat"])  # missing keys fall back to the point forecast
-
-
-def test_backtest_cubes_without_quantiles():
-    out = backtest_cubes(_eval_rows().drop(columns="forecast_quantiles"), "uid", levels=(80,))
-    assert out["native"] is None
-
-
-def test_backtest_cubes_drops_a_series_without_native_quantiles_when_required():
-    frame = _eval_rows()
-    frame.at[0, "forecast_quantiles"] = None  # first window of "a"
-    out = backtest_cubes(frame, "uid", levels=(80,), require_native=True)
-    assert list(out["ids"]) == ["b"] and out["dropped"] == 2  # "a" and "c"
-    out = backtest_cubes(frame, "uid", levels=(80,))  # without require_native: the forecast stands in
-    assert list(out["ids"]) == ["a", "b"]
-
-
-def test_backtest_cubes_drops_non_finite_and_short_arrays():
-    frame = _eval_rows()
-    frame.at[0, "actual"] = np.array([np.nan, 1.0])
-    frame.at[3, "forecast"] = np.array([1.0])
-    out = backtest_cubes(frame, "uid")
-    assert len(out["ids"]) == 0 and out["dropped"] == 3
 
 
 def test_group_columns():

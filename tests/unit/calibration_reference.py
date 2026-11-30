@@ -4,100 +4,24 @@ Production never runs this module: calibrate_intervals runs the Spark path. It i
 method that the Spark path is checked against (test_calibration_spark.py, test_calibrate_intervals.py), and what the
 golden tests check against the research notebook (test_calibration.py). Both paths share the math of
 mmf_sa.intervals.conformal (fit_plan, score_cubes, fit_from_statistics, window_bounds, the metrics); what is here is
-the rest, written once more in numpy: the backtest cubes, the features and classes, the pools and their statistics,
-and the application of the corrections.
+the rest, written once more in numpy: the features and classes, the pools and their statistics, and the application
+of the corrections. The backtest cubes are given as they are: the tests build Spark's rows from them, so that
+spark.long_backtest is checked against them.
 
-Backtest values are cubes of shape (N series, W windows, H steps). The validation notebooks (tests/validation) import
-it too, for backtest_cubes.
+Backtest values are cubes of shape (N series, W windows, H steps). tests/validation/pi_scale_candidates.py imports it
+too, for calibrate_model.
 """
 import numpy as np
 import pandas as pd
 
 from mmf_sa.intervals.calibration_scoring import _add_intervals, median_corrections, FALLBACK_COLUMNS
-from mmf_sa.intervals.config import interval_levels, level_quantiles
+from mmf_sa.intervals.config import interval_levels
 from mmf_sa.intervals.conformal import (
     MARGINAL_POOL, MEAN_ABS_REQUEST, OTHER_GROUP, SERIES_SCALE, conformal_rank, cqr_lower_from_statistics,
     finalize_bounds, fit_from_statistics, fit_plan, interval_metrics, scaled_absolute_error, score_cubes,
     series_scale_factors, shrinkage_weight, stat_requests, upper_quantile, window_bounds, wis_from_metrics,
 )
 from mmf_sa.intervals.features import ABC_SHARES, SB_ADI, SB_CV2
-from mmf_sa.intervals.quantiles import quantile_key
-
-
-# --- Backtest alignment, for the validation notebooks (intervals.spark.long_backtest) -----------------------------
-
-
-def backtest_cubes(frame: pd.DataFrame, series_col: str, levels=(), require_native: bool = False):
-    """
-    Cubes of one model's backtest rows from evaluation_output, for the validation notebooks (tests/validation). The
-    unit tests check spark.long_backtest against the cubes they build the rows from, so they do not need this.
-    Parameters:
-        frame (pd.DataFrame): Rows with series_col, backtest_window_start_date, forecast and actual
-            arrays, and optionally forecast_quantiles maps.
-        series_col (str): Series id column.
-        levels: Central levels whose native bands to extract from forecast_quantiles.
-        require_native (bool): Whether every window needs its native quantiles (CQR); a series with a window
-            without them is dropped, as in intervals.spark.long_backtest.
-    Every series keeps its last W windows, W being the most common window count. Series with
-    fewer windows, or with arrays of the wrong length or non-finite values, are dropped.
-    Missing native quantiles fall back to the point forecast (or drop the series, with require_native).
-    Returns: dict with ids (N,), dates (N, W), y and yhat (N, W, H), native {level: (lo, hi)} or None,
-        and dropped (number of series dropped).
-    """
-    frame = frame.sort_values([series_col, "backtest_window_start_date"])
-    counts = frame.groupby(series_col).size()
-    w = int(counts.mode().iloc[0])
-    h = int(pd.Series([np.size(a) if a is not None else 0 for a in frame["forecast"]]).mode().iloc[0])
-    has_q = "forecast_quantiles" in frame.columns
-    keys = {lv: tuple(quantile_key(q) for q in level_quantiles(lv)) for lv in levels}
-    ids, dates, ys, yhats, bands = [], [], [], [], []
-    dropped = 0
-    for sid, g in frame.groupby(series_col, sort=True):
-        g = g.iloc[-w:]
-        if len(g) < w:
-            dropped += 1
-            continue
-        if require_native and has_q and g["forecast_quantiles"].isna().any():
-            dropped += 1
-            continue
-        try:
-            y = np.stack([np.asarray(a, dtype=float).reshape(-1) for a in g["actual"]])
-            yhat = np.stack([np.asarray(a, dtype=float).reshape(-1) for a in g["forecast"]])
-        except (ValueError, TypeError):
-            dropped += 1
-            continue
-        if y.shape != (w, h) or yhat.shape != (w, h) or not (np.isfinite(y).all() and np.isfinite(yhat).all()):
-            dropped += 1
-            continue
-        band = {}
-        for lv, (k_lo, k_hi) in keys.items():
-            los, his = [], []
-            for m, fallback in zip(g["forecast_quantiles"] if has_q else [None] * w, yhat):
-                # Spark returns map columns as dicts, or as lists of (key, value) pairs with some Arrow versions.
-                m = dict(m) if m is not None and not isinstance(m, dict) else (m or {})
-                lo = np.asarray(m.get(k_lo, fallback), dtype=float)
-                hi = np.asarray(m.get(k_hi, fallback), dtype=float)
-                if lo.shape != (h,) or hi.shape != (h,):
-                    lo, hi = fallback, fallback
-                los.append(np.where(np.isfinite(lo), lo, fallback))
-                his.append(np.where(np.isfinite(hi), hi, fallback))
-            band[lv] = (np.stack(los), np.stack(his))
-        ids.append(sid)
-        dates.append(g["backtest_window_start_date"].to_numpy())
-        ys.append(y)
-        yhats.append(yhat)
-        bands.append(band)
-    native = None
-    if has_q and levels and frame["forecast_quantiles"].notna().any():
-        native = {lv: (np.stack([b[lv][0] for b in bands]), np.stack([b[lv][1] for b in bands])) for lv in levels}
-    return {
-        "ids": np.array(ids, dtype=object),
-        "dates": np.array(dates) if dates else np.empty((0, w)),
-        "y": np.stack(ys) if ys else np.empty((0, w, h)),
-        "yhat": np.stack(yhats) if yhats else np.empty((0, w, h)),
-        "native": native if ids else None,
-        "dropped": dropped,
-    }
 
 
 # --- Features and classes (intervals.spark.series_features, classify) ---------------------------------------------

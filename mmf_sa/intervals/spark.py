@@ -136,7 +136,7 @@ def _all_finite(arr):
 
 def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: bool, require_native: bool = False):
     """
-    One model's backtest rows aligned as calibration_reference.backtest_cubes does, exploded to one row per
+    One model's backtest rows aligned (each series' last W windows), exploded to one row per
     series, window and step.
     Parameters:
         eval_sdf (DataFrame): The model's evaluation_output rows (series_col as string,

@@ -47,19 +47,34 @@ import pandas as pd
 from pyspark.sql import functions as F
 
 from mmf_sa.intervals import conformal
+from mmf_sa.intervals import spark as calibration_spark
 from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
 
 # The numpy reference of the calibration is in the test package (tests/unit/calibration_reference.py), not in mmf_sa:
 # run this notebook from a checkout of the repository (e.g. a Git folder), whose root is two levels up.
 sys.path.insert(0, str(pathlib.Path.cwd().parents[1]))
 from tests.unit import calibration_reference as reference  # noqa: E402
-from tests.unit.calibration_reference import backtest_cubes  # noqa: E402
 
 DATASETS = [d.strip() for d in dbutils.widgets.get("datasets").split(",") if d.strip()]
 N_SERIES, W = int(dbutils.widgets.get("n_series")), int(dbutils.widgets.get("windows"))
 CATALOG, SCHEMA = dbutils.widgets.get("catalog"), dbutils.widgets.get("schema")
 H_OF = {"m5": 28, "m4_monthly": 18}
 LEVELS = [80, 95]
+
+
+def backtest_arrays(rows):
+    """
+    Series ids (N,), actuals and forecasts (N, W, H) of one model's evaluation_output rows (one metric), aligned by
+    spark.long_backtest as calibrate_intervals aligns them: each series' last W windows, incomplete or non-finite
+    series dropped.
+    """
+    rows = rows.withColumn("unique_id", F.col("unique_id").cast("string"))
+    long, w, h, _, _ = calibration_spark.long_backtest(rows, "unique_id", (), False)
+    pdf = long.select("unique_id", "window", "step", "y", "yhat").toPandas()
+    pdf = pdf.sort_values(["unique_id", "window", "step"])
+    ids = pdf["unique_id"].drop_duplicates().to_numpy(dtype=object)
+    y, yhat = (pdf[c].to_numpy(dtype=float).reshape(len(ids), w, h) for c in ("y", "yhat"))
+    return ids, y, yhat
 ORIGINAL = {"pool_mean_abs": reference.pool_mean_abs, "series_scale_factors": reference.series_scale_factors}
 
 # COMMAND ----------
@@ -187,16 +202,16 @@ for dataset in DATASETS:
              .select("unique_id", "sigma", F.concat("abc_class", "xyz_class").alias("abc_xyz")).distinct().toPandas()
              .drop_duplicates("unique_id").set_index("unique_id"))
     ev = spark.table(f"{prefix}_evaluation_output").filter(F.col("metric_name") == "smape").select(
-        "unique_id", "model", "backtest_window_start_date", "forecast", "actual").toPandas()
+        "unique_id", "model", "backtest_window_start_date", "forecast", "actual")
     sc = spark.table(f"{prefix}_scoring_output").select("unique_id", "model", "y").toPandas()
     results[dataset] = {}
-    for model, rows in ev.groupby("model"):
-        cubes = backtest_cubes(rows, "unique_id")
+    for model in sorted(r["model"] for r in ev.select("model").distinct().collect()):
+        cube_ids, cube_y, cube_yhat = backtest_arrays(ev.filter(F.col("model") == model))
         point = sc[sc["model"] == model].set_index("unique_id")["y"]
-        keep = [i for i, u in enumerate(cubes["ids"]) if u in feats.index and u in point.index and u in actual
+        keep = [i for i, u in enumerate(cube_ids) if u in feats.index and u in point.index and u in actual
                 and len(actual[u]) == h]
-        ids = np.asarray(cubes["ids"], dtype=object)[keep]
-        y, yhat = cubes["y"][keep], cubes["yhat"][keep]
+        ids = cube_ids[keep]
+        y, yhat = cube_y[keep], cube_yhat[keep]
         sigma = feats.loc[ids, "sigma"].to_numpy(dtype=float)
         labels = feats.loc[ids, "abc_xyz"].to_numpy(dtype=object)
         y_test = np.stack([actual[u] for u in ids])
