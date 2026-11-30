@@ -280,11 +280,12 @@ def _model_output(spark, model):
     return spark.createDataFrame([tuple(r.get(f.name) for f in schema.fields) for r in (cal, metric)], schema)
 
 
-def _two_models(spark_session, monkeypatch, scoring=None):
+def _two_models(spark_session, monkeypatch, scoring=None, windows=None):
     """
     A calibrator of two models A and B whose calibration is stubbed (calibrate_model_spark returns one calibration row
     and one metric row each), as are their scoring rows (scoring(self, model), by default one row per model: their
-    inputs are a full run_forecast). The three output tables are real.
+    inputs are a full run_forecast). windows: backtest windows per model (default 3). The three output tables are
+    real.
     """
     prefix = f"default.pi_bug3_{uuid.uuid4().hex[:8]}"
     runs = {"A": {"run_id": "run-a", "run_date": datetime(2024, 1, 2), "metric_name": "rmse"},
@@ -296,7 +297,8 @@ def _two_models(spark_session, monkeypatch, scoring=None):
     monkeypatch.setattr(IntervalCalibrator, "calibration_features", lambda self, first_window, materializer: (
         backtest, 0.0))
     monkeypatch.setattr(calibration_spark, "calibrate_model_spark", lambda spark, rows, features, gid, model, pi,
-                        clip_lower, materializer: (_model_output(spark, model), {"method": "conformal"}))
+                        clip_lower, materializer: (_model_output(spark, model), {
+                            "method": "conformal", "w": (windows or {}).get(model, 3)}))
     if scoring is None:
         def scoring(self, model):
             return self.spark.createDataFrame([("s0", model)], "uid string, model string")
@@ -360,6 +362,14 @@ def test_a_model_whose_scoring_fails_writes_none_of_its_tables(spark_session, mo
     assert "scoring_output is unreadable" in out["models"]["A"]["error"]
     assert "error" not in out["models"]["B"] and out["models"]["B"]["scoring_rows"] == 1
     assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
+
+
+def test_a_single_backtest_window_warns_that_no_interval_metrics_are_written(spark_session, monkeypatch, caplog):
+    with caplog.at_level("WARNING"):
+        out = _two_models(spark_session, monkeypatch, windows={"A": 1}).run()
+    assert (out["models"]["A"]["windows"], out["models"]["B"]["windows"]) == (1, 3)
+    warnings = [r.getMessage() for r in caplog.records if "leave-one-window-out metrics" in r.getMessage()]
+    assert len(warnings) == 1 and warnings[0].startswith("A: 1 backtest window")
 
 @pytest.fixture
 def configured(monkeypatch):

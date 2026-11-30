@@ -325,6 +325,13 @@ class IntervalCalibrator:
                 if info.get("dropped"):
                     _logger.warning(f"{model}: {info['dropped']} series dropped from calibration "
                                     "(incomplete or non-finite backtest windows).")
+                if info.get("w") is not None:
+                    summary["windows"] = info["w"]
+                    if info["w"] < 2 and pi is blocks[0][0]:  # once per model: its blocks share the backtest
+                        _logger.warning(f"{model}: {info['w']} backtest window. The intervals are calibrated on it, "
+                                        "but their leave-one-window-out metrics (coverage, MSIS, WIS) need 2 windows "
+                                        "or more and are not written; 3 or more also give better per-series "
+                                        "intervals.")
                 if result is None:
                     _logger.warning(f"{model}: no series to calibrate.")
                     return {**summary, "error": "no series to calibrate"}

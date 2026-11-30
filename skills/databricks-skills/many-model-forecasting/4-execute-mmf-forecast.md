@@ -375,8 +375,9 @@ For option (d), add: the calibration job corrects the models' own bands (or, for
 from the backtest errors) so that they reach the requested coverage on the backtest, for every model. It runs
 `mmf_sa.calibrate_intervals` on CPU after all forecast jobs, reading only their tables, and writes
 `{use_case}_scoring_output_intervals` (the calibrated intervals) plus `{use_case}_evaluation_output_calibration` and
-`{use_case}_evaluation_output_interval_metrics` (out-of-sample coverage, which Skill 5 reports). It needs at least 2
-backtest windows, and 3 or more give better per-series intervals (Step 1b).
+`{use_case}_evaluation_output_interval_metrics` (out-of-sample coverage, which Skill 5 reports). With 1 backtest
+window it still calibrates, but writes no out-of-sample interval metrics, which need 2 windows or more (it warns); 3
+or more also give better per-series intervals (Step 1b).
 
 - Option (a): set `{prediction_intervals}` to `None` in every notebook.
 - Options (b)/(c): set `{prediction_intervals}` to the Python dict literal in every notebook (local, global ML, the GPU orchestrators and the serverless GPU notebooks; the Step 3e non-forecastable notebooks use the same value). If the user wants bound columns for SQL or dashboards, add `"output_format": "both"` (adds `y_lo_80`, `y_hi_80`, ...).
