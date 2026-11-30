@@ -464,7 +464,11 @@ no usable history uses the median scale.
   scores and shrunk toward the pool's: q_i = lambda q_series + (1 - lambda) q_pool, lambda = W / (W + kappa) with
   kappa = 10 (`coverage.shrinkage_kappa`), so with 3 windows a series gets 23% weight. With fewer windows than the widest
   level needs for a finite rank per step (`windows_for_finite_bounds`: 9 at 80%, 39 at 95%), a series' quantiles are
-  computed over all its W x H scores and the pool's step profile is applied as a ratio (`coverage.pool_horizon: auto`).
+  computed over all its W x H scores and the pool's step profile is applied as a ratio (`coverage.pool_horizon: auto`):
+  the pool's tail at each step over its tail over all steps, with that denominator floored at 0.1 x the pool's spread
+  and the ratio clipped at 0, so that a pooled tail near zero or a step of the other sign cannot blow up or invert it.
+  Residual tails grow roughly in proportion with the horizon, which a ratio follows; CQR adds its profile instead
+  (its scores are corrections near zero). See `tests/validation/POOLING_VALIDATION.md`, "Step profile".
 - **Bounds.** yhat + sigma_i q_lo and yhat + sigma_i q_hi.
 - **Other targets.** `marginal` and `group` use the pool's quantiles without per-series shrinkage. `series_scale`
   shrinks a scale estimate of each series instead of its tail quantiles: scores are divided by

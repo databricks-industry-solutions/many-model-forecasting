@@ -171,6 +171,25 @@ def test_method_by_model_native_falls_back_without_bands(cubes, caplog):
     assert "falling back" in caplog.text and "Chronos2" in caplog.text
 
 
+def test_a_pooled_tail_near_zero_with_a_step_of_the_other_sign_keeps_the_intervals_bounded():
+    """
+    Intermittent-like scores: at 80%, the pool's lower tail over both steps is 1e-6 (its 24th smallest of 240), the
+    lower tail of step 1 is -1 (12th smallest of 120) and that of step 2 is 1e-6. The step profile -1 / 1e-6 would
+    scale the series' tails by -1e6; floored and clipped, they stay within the range of the scores.
+    """
+    rng = np.random.default_rng(4)
+    n, w = 40, 3
+    steps = []
+    for low in (-1.0, 1e-6):
+        values = np.concatenate([np.full(12, low), rng.uniform(1.0, 3.0, n * w - 12)])
+        steps.append(rng.permutation(values).reshape(n, w))
+    e = np.stack(steps, axis=2)
+    r = calibrate_model(e, np.zeros_like(e), np.ones(n), _pi(method="conformal", levels=[80]))[80]
+    assert r["target"] == "series"
+    assert np.isfinite(r["q_lo"]).all() and np.isfinite(r["q_hi"]).all()
+    assert np.abs(r["q_lo"]).max() < 3.0 and np.abs(r["q_hi"]).max() < 3.0
+
+
 def test_leave_one_window_out_metrics(cubes):
     y, yhat, sigma, labels, _ = cubes
     pi = _pi(coverage={"target": "group", "group_col": "auto"})

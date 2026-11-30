@@ -29,6 +29,9 @@ SERIES_SCALE = "series_scale"
 # Pool statistic of the series_scale target: the mean absolute residual score of the pool.
 MEAN_ABS_REQUEST = ("e", "mean_abs", None, True)
 
+# Floor of the denominator of a step profile (step_ratio), as a fraction of the pool's spread.
+PROFILE_FLOOR = 0.1
+
 
 def conformal_rank(n: int, q: float, upper: bool):
     """
@@ -335,6 +338,18 @@ def cqr_lower_from_statistics(plan, level, cubes, pools, stats):
     return _pooled_upper(stats, pools, cubes, "slo", 1 - a / 2, plan["kappa"], w, h)
 
 
+def step_ratio(g: np.ndarray, pooled: np.ndarray, spread: np.ndarray, default_sign: float) -> np.ndarray:
+    """
+    Step profile g(k) / pooled of a pool's tail, (N, H): g (N, H) is the tail at each step, pooled (N,) the tail over
+    all steps. The denominator is floored at PROFILE_FLOOR x the pool's spread (upper minus lower tail over all steps),
+    keeping its sign (default_sign when it is 0), and the ratio is clipped at 0, so that a pooled tail near zero cannot
+    blow the profile up and a step whose tail has the other sign cannot invert it.
+    """
+    sign = np.where(pooled != 0, np.sign(pooled), default_sign)
+    den = sign * np.maximum(np.abs(pooled), PROFILE_FLOOR * np.maximum(spread, 1e-9))
+    return np.clip(g / den[:, None], 0.0, None)
+
+
 def fit_from_statistics(plan: dict, level: float, cubes: dict, pools: np.ndarray, stats: dict, m_lo: float = None,
                         horizon: int = None):
     """
@@ -374,10 +389,13 @@ def fit_from_statistics(plan: dict, level: float, cubes: dict, pools: np.ndarray
             s_lo, s_hi, s_inf = tail_quantiles(e.reshape(n, -1).T, level)
             all_lo = _lookup_pooled(stats, pools, ("e", a / 2, False, True))
             all_hi = _lookup_pooled(stats, pools, ("e", 1 - a / 2, True, True))
-            safe_lo = np.where(np.abs(all_lo) > 1e-9, all_lo, 1.0)
-            safe_hi = np.where(np.abs(all_hi) > 1e-9, all_hi, 1.0)
-            r_lo = np.where((np.abs(all_lo) > 1e-9)[:, None], g_lo / safe_lo[:, None], 1.0)
-            r_hi = np.where((np.abs(all_hi) > 1e-9)[:, None], g_hi / safe_hi[:, None], 1.0)
+            # The series' tail over its steps takes its pool's step profile as a ratio: residual tails grow roughly
+            # in proportion with the horizon, so a series twice as wide as its pool is twice as wide at every step.
+            # CQR adds its profile instead (_pooled_upper): its scores are corrections of bands that already have a
+            # step profile, and sit near zero, where a ratio is ill-defined. On the pooling study's datasets the
+            # additive form under-covers (tests/validation/POOLING_VALIDATION.md, "Step profile").
+            r_lo = step_ratio(g_lo, all_lo, all_hi - all_lo, -1.0)
+            r_hi = step_ratio(g_hi, all_hi, all_hi - all_lo, 1.0)
             q_lo = lam * s_lo[:, None] * r_lo + (1 - lam) * g_lo
             q_hi = lam * s_hi[:, None] * r_hi + (1 - lam) * g_hi
         else:

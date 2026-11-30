@@ -16,7 +16,7 @@
 # MAGIC   errors per horizon step, `np.quantile` without finite-sample correction, symmetric around the point forecast,
 # MAGIC   no clipping. A baseline without pooling, for comparison.
 # MAGIC * `profile_ratio`, `profile_floor`, `profile_additive`: the default conformal fit for every model, with three
-# MAGIC   forms of the pool's step profile (`profile_quantiles`): the current ratio, the ratio with a floored
+# MAGIC   forms of the pool's step profile (`profile_quantiles`): the former ratio, the ratio with a floored
 # MAGIC   denominator and clipped at 0, and the additive form of CQR. Their triggers are in `step_profile`.
 # MAGIC
 # MAGIC With `reuse` set, the forecasts and calibrations of an earlier run with the same dataset, windows and seed are
@@ -562,12 +562,12 @@ PROFILE_FLOOR, KAPPA = 0.1, 10
 
 def profile_quantiles(e, lv, lam):
     """
-    q_lo, q_hi (N, H) of the default conformal fit (coverage.target "series", one pool) on scores e (N, W, H) at level
-    lv, in three forms of the pool's step profile applied to each series' steps-pooled tail s: ratio, the current form,
-    lam s g(k) / all + (1 - lam) g(k) (all guarded at |all| > 1e-9); floor, the same with all floored at
-    PROFILE_FLOOR x the pool's spread (keeping its sign) and the ratio clipped at 0; additive, g(k) + lam (s - all),
-    the form of CQR. g(k) is the pool's tail at step k and all its tail over all steps. Also returns how often the
-    floor and the clip apply.
+    q_lo, q_hi (N, H) of the default conformal fit (coverage.target "series", one pool) on scores e (N, W, H) at
+    level lv, in three forms of the pool's step profile applied to each series' steps-pooled tail s: ratio, the
+    former form, lam s g(k) / all + (1 - lam) g(k) (all guarded at |all| > 1e-9); floor, the same with all floored
+    at PROFILE_FLOOR x the pool's spread (keeping its sign) and the ratio clipped at 0 (conformal.step_ratio since);
+    additive, g(k) + lam (s - all), the form of CQR. g(k) is the pool's tail at step k and all its tail over all
+    steps. Also returns how often the floor and the clip apply.
     """
     n, w, h = e.shape
     g_lo, g_hi, _ = conformal.tail_quantiles(e.reshape(-1, h), lv)          # (H,): the pool per step

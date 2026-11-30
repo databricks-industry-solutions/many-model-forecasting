@@ -410,17 +410,17 @@ the median over models of the WIS relative to the default.
 
 With fewer backtest windows than the widest level needs per step (`pool_horizon: auto`, here always: 3 or 6 windows
 against 39 at 95%), the default conformal target computes each series' tail quantile s over all its steps and applies
-its pool's step profile: today as a ratio, q(k) = λ s g(k) / all + (1 − λ) g(k), where g(k) is the pool's tail at step
-k and all its tail over all steps, with |all| > 1e-9 as the only guard. CQR applies its profile additively. Review
-question: is the ratio better than the additive form, q(k) = g(k) + λ (s − all), and is it safe when all is near zero,
-or of the other sign than g(k)?
+its pool's step profile: before this study as a ratio, q(k) = λ s g(k) / all + (1 − λ) g(k), where g(k) is the pool's
+tail at step k and all its tail over all steps, with |all| > 1e-9 as the only guard. CQR applies its profile
+additively. Review question: is the ratio better than the additive form, q(k) = g(k) + λ (s − all), and is it safe
+when all is near zero, or of the other sign than g(k)?
 
 `pi_calibration_coverage.py` (`profile_quantiles`) computes three forms of this fit for every model (method conformal,
 one pool, λ = W / (W + 10)) from the backtests of the pooling study, and scores them on the same held-out horizon:
-`profile_ratio`, the current form (it equals the default's intervals for the models whose default method is
-conformal); `profile_floor`, the ratio with its denominator floored at 0.1 × the pool's spread (all_hi − all_lo),
-keeping its sign, and clipped at 0; and `profile_additive`. Run 500250689098840, seed 7, 3 and 6 windows, results in
-`results/pi_step_profile_*.json`.
+`profile_ratio`, the form before this study (at run time it equals the default's intervals for the models whose
+default method is conformal); `profile_floor`, the ratio with its denominator floored at 0.1 × the pool's spread
+(all_hi − all_lo), keeping its sign, and clipped at 0; and `profile_additive`. Run 500250689098840, seed 7, 3 and 6
+windows, results in `results/pi_step_profile_*.json`.
 
 **Coverage 80 / 95 (mean over the 3 models) and WIS relative to the ratio (mean over models)**
 
@@ -461,19 +461,24 @@ keeping its sign, and clipped at 0; and `profile_additive`. Run 500250689098840,
 | Traffic | 3 | BaselineWindowAverage | 80 | -2.7153 / 2.5152 | 0 / 8 | -0.434 to 2.212 |
 | Traffic | 6 | BaselineWindowAverage | 80 | -2.3564 / 2.5407 | 1 / 6 | -0.288 to 1.99 |
 
-- **The ratio is better than the additive form.** The additive form loses 0.8 points of coverage at 80% and 0.9 at
-  95% on average, and up to 5.4 points at 95% (Traffic, 6 windows), with a WIS higher by 0.4% on average and up to
-  2.4%. Paired over series, its WIS is higher beyond the bootstrap noise for 20 of the 63 dataset × model pairs and
-  lower for 7 (by 1.7% at most, SeasonalNaive on EPF and Electricity; under 0.4% for the others). Residual tails grow with the horizon roughly in proportion, so
-  a series that is twice as wide as its pool is twice as wide at every step; adding the difference instead gives the
-  wide series too little width at the late steps and the narrow ones too much. CQR scores, on the other hand, are
-  corrections of bands that already have the step profile, and sit near zero, where a ratio is ill-defined.
-- **The pooled tails are never near zero**: |all| is at least 0.1 × the spread for every model and level, so the
-  floor never applies. The 1e-9 guard was not reached either.
+- **The ratio is better than the additive form.** The additive form loses 0.8 points of coverage at 80% and 0.9 at 95%
+  on average, and up to 5.4 points at 95% (Traffic, 6 windows), with a WIS higher by 0.4% on average and up to 2.4%.
+  Paired over series, its WIS is higher beyond the bootstrap noise for 20 of the 63 dataset × model pairs and lower
+  for 7 (by 1.7% at most, SeasonalNaive on EPF and Electricity; under 0.4% for the others). Residual tails grow with
+  the horizon roughly in proportion, so a series that is twice as wide as its pool is twice as wide at every step;
+  adding the difference instead gives the wide series too little width at the late steps and the narrow ones too much.
+  CQR scores, on the other hand, are corrections of bands that already have the step profile, and sit near zero, where
+  a ratio is ill-defined.
+- **The pooled tails are never near zero**: |all| is at least 0.1 × the spread for every model and level, so the floor
+  never applies. The 1e-9 guard was not reached either.
 - **The ratio does go negative**: on 7 of the 126 model and level combinations, a few steps of the pool's upper (and
-  twice lower) tail have the other sign than its tail over all steps, which inverts the series' profile at those
-  steps (WindowAverage on Electricity and Traffic, CrostonSBA on Online Retail). Clipping the ratio at 0 changes the
+  twice lower) tail have the other sign than its tail over all steps, which inverts the series' profile at those steps
+  (WindowAverage on Electricity and Traffic, CrostonSBA on Online Retail). Clipping the ratio at 0 changes the
   intervals of those models only: coverage by 0.4 points at most (upward), WIS by 0.24% at most (higher beyond the
   noise for 3 pairs: WindowAverage on Traffic at 3 and 6 windows, CrostonSBA on Online Retail at 3).
 - **Decision**: keep the ratio, floor its denominator at 0.1 × the pool's spread with its sign and clip it at 0, as a
-  guard that costs nothing measurable here, and document why the conformal and CQR profiles differ.
+  guard that costs nothing measurable here, and document why the conformal and CQR profiles differ
+  (`conformal.step_ratio`). With small pools the guard does apply: on the 30-series M5 sample of the golden tests,
+  pooled per ABC × XYZ or Syntetos-Boylan class with `min_scores_per_group: 1`, it changes a few series of 40 of the
+  notebook's variants, raising coverage by 0.1 to 0.2 points and lowering MSIS by up to 0.8%. The golden tests put the
+  notebook's form back to check the rest of the fit against the notebook.

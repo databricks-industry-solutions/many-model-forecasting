@@ -18,10 +18,11 @@ import pandas as pd
 import pytest
 
 from mmf_sa.exceptions import ConfigurationError
+from mmf_sa.intervals import conformal
 from mmf_sa.intervals.calibration_config import resolve_clip_lower, resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
     OTHER_GROUP, conformal_rank, cqr_bounds, finalize_bounds, interval_metrics, residual_bounds, scaled_absolute_error,
-    wis_from_metrics,
+    step_ratio, wis_from_metrics,
 )
 
 from .calibration_reference import calibrate_model, classify_series, merge_small_groups, series_features
@@ -57,6 +58,17 @@ def _fit(scores, level, labels=None, **coverage):
 ])
 def test_conformal_rank(n, q, upper, expected):
     assert conformal_rank(n, q, upper) == expected
+
+
+def test_step_ratio_floors_its_denominator_and_clips_at_zero():
+    # A pooled tail near zero: the denominator is floored at 0.1 x the spread (4), keeping its sign.
+    np.testing.assert_allclose(step_ratio(np.array([[-1.0, -2.0]]), np.array([-1e-6]), np.array([4.0]), -1.0),
+                               [[2.5, 5.0]])
+    # A step whose tail has the other sign than the pooled tail: the ratio is clipped at 0, not inverted.
+    np.testing.assert_allclose(step_ratio(np.array([[1.0, -1.0, 2.0]]), np.array([1.0]), np.array([2.0]), 1.0),
+                               [[1.0, 0.0, 2.0]])
+    # A pooled tail of exactly 0 takes the default sign of its side.
+    np.testing.assert_allclose(step_ratio(np.array([[-1.0]]), np.array([0.0]), np.array([2.0]), -1.0), [[5.0]])
 
 
 def test_merge_small_groups():
@@ -192,10 +204,20 @@ def test_golden_features(golden):
     np.testing.assert_array_equal(classes["abc_xyz"], golden["abc_xyz"])
 
 
+def _notebook_step_ratio(g, pooled, spread, default_sign):
+    """The notebook's step profile: g / pooled, with |pooled| > 1e-9 as the only guard (no floor, no clip)."""
+    ok = np.abs(pooled) > 1e-9
+    return np.where(ok[:, None], g / np.where(ok, pooled, 1.0)[:, None], 1.0)
+
+
 @pytest.mark.parametrize("model", ["CrostonSBA", "AutoETS"])
 @pytest.mark.parametrize("W", [3, 12])
 @pytest.mark.parametrize("level", [80, 95])
-def test_golden_residual_conformal(golden, model, W, level):
+def test_golden_residual_conformal(golden, model, W, level, monkeypatch):
+    # MMF floors and clips the step profile (conformal.step_ratio); in the small ABC x XYZ and Syntetos-Boylan groups
+    # of this sample that changes a few series (coverage +0.1 to +0.2 points, MSIS -0.8% at most). The notebook's
+    # form is put back here, so that the rest of the fit is checked against the notebook.
+    monkeypatch.setattr(conformal, "step_ratio", _notebook_step_ratio)
     sigma = golden["sigma"]
     yhat_cal = np.nan_to_num(np.maximum(golden[f"{model}_cal"], 0.0))[:, -W:, :]
     yhat_test = np.nan_to_num(np.maximum(golden[f"{model}_test"], 0.0))
