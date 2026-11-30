@@ -405,3 +405,75 @@ the median over models of the WIS relative to the default.
   spiky series widen the one pool for every series. ABC x XYZ pooling helps on the same dataset (above); it is the
   limit of one pool on spiky intermittent demand. At 6 windows, Electricity is even (WIS -1 to -2%), where the
   default over-covers (0.968 at 95%).
+
+## Step profile of the per-series conformal intervals: ratio or additive
+
+With fewer backtest windows than the widest level needs per step (`pool_horizon: auto`, here always: 3 or 6 windows
+against 39 at 95%), the default conformal target computes each series' tail quantile s over all its steps and applies
+its pool's step profile: today as a ratio, q(k) = λ s g(k) / all + (1 − λ) g(k), where g(k) is the pool's tail at step
+k and all its tail over all steps, with |all| > 1e-9 as the only guard. CQR applies its profile additively. Review
+question: is the ratio better than the additive form, q(k) = g(k) + λ (s − all), and is it safe when all is near zero,
+or of the other sign than g(k)?
+
+`pi_calibration_coverage.py` (`profile_quantiles`) computes three forms of this fit for every model (method conformal,
+one pool, λ = W / (W + 10)) from the backtests of the pooling study, and scores them on the same held-out horizon:
+`profile_ratio`, the current form (it equals the default's intervals for the models whose default method is
+conformal); `profile_floor`, the ratio with its denominator floored at 0.1 × the pool's spread (all_hi − all_lo),
+keeping its sign, and clipped at 0; and `profile_additive`. Run 500250689098840, seed 7, 3 and 6 windows, results in
+`results/pi_step_profile_*.json`.
+
+**Coverage 80 / 95 (mean over the 3 models) and WIS relative to the ratio (mean over models)**
+
+| Dataset | Windows | ratio | floored ratio | additive | WIS floored | WIS additive |
+|---|---|---|---|---|---|---|
+| M5 | 3 | 0.788 / 0.946 | 0.788 / 0.946 | 0.787 / 0.946 | +0.00% | -0.09% |
+| M5 | 6 | 0.785 / 0.946 | 0.785 / 0.946 | 0.785 / 0.946 | +0.00% | -0.08% |
+| Car Parts | 3 | 0.842 / 0.949 | 0.842 / 0.949 | 0.842 / 0.949 | +0.00% | +0.02% |
+| Hospital | 3 | 0.811 / 0.947 | 0.811 / 0.947 | 0.811 / 0.947 | +0.00% | +0.02% |
+| Hospital | 6 | 0.822 / 0.957 | 0.822 / 0.957 | 0.823 / 0.957 | +0.00% | +0.02% |
+| Web Traffic | 3 | 0.793 / 0.938 | 0.793 / 0.938 | 0.793 / 0.939 | +0.00% | -0.06% |
+| Web Traffic | 6 | 0.826 / 0.950 | 0.826 / 0.950 | 0.826 / 0.950 | +0.00% | -0.00% |
+| London smart meters | 3 | 0.836 / 0.957 | 0.836 / 0.957 | 0.836 / 0.957 | +0.00% | -0.02% |
+| London smart meters | 6 | 0.795 / 0.945 | 0.795 / 0.945 | 0.795 / 0.945 | +0.00% | -0.28% |
+| Electricity | 3 | 0.705 / 0.852 | 0.705 / 0.852 | 0.690 / 0.842 | +0.00% | +0.78% |
+| Electricity | 6 | 0.858 / 0.961 | 0.858 / 0.961 | 0.837 / 0.934 | +0.00% | +0.32% |
+| Online Retail | 3 | 0.811 / 0.949 | 0.811 / 0.949 | 0.786 / 0.918 | +0.01% | +1.68% |
+| Online Retail | 6 | 0.801 / 0.946 | 0.801 / 0.946 | 0.775 / 0.919 | +0.00% | +1.99% |
+| TourismLarge | 3 | 0.792 / 0.945 | 0.792 / 0.945 | 0.792 / 0.945 | +0.00% | +0.09% |
+| TourismLarge | 6 | 0.777 / 0.949 | 0.777 / 0.949 | 0.777 / 0.949 | +0.00% | +0.05% |
+| M4 monthly | 3 | 0.767 / 0.933 | 0.767 / 0.933 | 0.766 / 0.932 | +0.00% | +0.06% |
+| M4 monthly | 6 | 0.777 / 0.937 | 0.777 / 0.937 | 0.773 / 0.935 | +0.00% | +0.25% |
+| Traffic | 3 | 0.678 / 0.874 | 0.679 / 0.874 | 0.653 / 0.843 | +0.07% | +1.70% |
+| Traffic | 6 | 0.748 / 0.912 | 0.748 / 0.912 | 0.714 / 0.858 | +0.08% | +2.36% |
+| EPF prices | 3 | 0.796 / 0.906 | 0.796 / 0.906 | 0.798 / 0.909 | +0.00% | -0.51% |
+| EPF prices | 6 | 0.818 / 0.958 | 0.818 / 0.958 | 0.811 / 0.957 | +0.00% | -0.13% |
+| **mean** | | 0.792 / 0.936 | 0.792 / 0.936 | 0.784 / 0.927 | +0.01% | +0.39% |
+
+**Where the floor or the clip applies (per model and level, 126 in all)**
+
+| Dataset | Windows | Model | Level | pooled tails lo / hi | steps with a negative ratio lo / hi | ratio range hi |
+|---|---|---|---|---|---|---|
+| Electricity | 3 | BaselineWindowAverage | 80 | -4.7514 / 4.0133 | 2 / 4 | -0.086 to 1.695 |
+| Online Retail | 3 | CrostonSBA | 80 | -1.529 / 1.2511 | 0 / 2 | -0.203 to 1.656 |
+| Online Retail | 3 | CrostonSBA | 95 | -5.0422 / 5.7791 | 0 / 2 | -0.025 to 1.578 |
+| Online Retail | 6 | CrostonSBA | 80 | -1.4388 / 1.1076 | 0 / 2 | -0.19 to 1.692 |
+| Online Retail | 6 | CrostonSBA | 95 | -3.952 / 5.3726 | 0 / 2 | -0.023 to 1.51 |
+| Traffic | 3 | BaselineWindowAverage | 80 | -2.7153 / 2.5152 | 0 / 8 | -0.434 to 2.212 |
+| Traffic | 6 | BaselineWindowAverage | 80 | -2.3564 / 2.5407 | 1 / 6 | -0.288 to 1.99 |
+
+- **The ratio is better than the additive form.** The additive form loses 0.8 points of coverage at 80% and 0.9 at
+  95% on average, and up to 5.4 points at 95% (Traffic, 6 windows), with a WIS higher by 0.4% on average and up to
+  2.4%. Paired over series, its WIS is higher beyond the bootstrap noise for 20 of the 63 dataset × model pairs and
+  lower for 7 (by 1.7% at most, SeasonalNaive on EPF and Electricity; under 0.4% for the others). Residual tails grow with the horizon roughly in proportion, so
+  a series that is twice as wide as its pool is twice as wide at every step; adding the difference instead gives the
+  wide series too little width at the late steps and the narrow ones too much. CQR scores, on the other hand, are
+  corrections of bands that already have the step profile, and sit near zero, where a ratio is ill-defined.
+- **The pooled tails are never near zero**: |all| is at least 0.1 × the spread for every model and level, so the
+  floor never applies. The 1e-9 guard was not reached either.
+- **The ratio does go negative**: on 7 of the 126 model and level combinations, a few steps of the pool's upper (and
+  twice lower) tail have the other sign than its tail over all steps, which inverts the series' profile at those
+  steps (WindowAverage on Electricity and Traffic, CrostonSBA on Online Retail). Clipping the ratio at 0 changes the
+  intervals of those models only: coverage by 0.4 points at most (upward), WIS by 0.24% at most (higher beyond the
+  noise for 3 pairs: WindowAverage on Traffic at 3 and 6 windows, CrostonSBA on Online Retail at 3).
+- **Decision**: keep the ratio, floor its denominator at 0.1 × the pool's spread with its sign and clip it at 0, as a
+  guard that costs nothing measurable here, and document why the conformal and CQR profiles differ.

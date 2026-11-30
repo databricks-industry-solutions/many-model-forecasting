@@ -15,6 +15,9 @@
 # MAGIC   (`conformal_error`, `conformal_distribution`), rebuilt in numpy from the same backtest: each series' own absolute
 # MAGIC   errors per horizon step, `np.quantile` without finite-sample correction, symmetric around the point forecast,
 # MAGIC   no clipping. A baseline without pooling, for comparison.
+# MAGIC * `profile_ratio`, `profile_floor`, `profile_additive`: the default conformal fit for every model, with three
+# MAGIC   forms of the pool's step profile (`profile_quantiles`): the current ratio, the ratio with a floored
+# MAGIC   denominator and clipped at 0, and the additive form of CQR. Their triggers are in `step_profile`.
 # MAGIC
 # MAGIC With `reuse` set, the forecasts and calibrations of an earlier run with the same dataset, windows and seed are
 # MAGIC read from their tables instead of being recomputed.
@@ -61,6 +64,7 @@ import pandas as pd
 from pyspark.sql import functions as F
 
 from mmf_sa import calibrate_intervals, run_forecast
+from mmf_sa.intervals import conformal
 from mmf_sa.intervals import spark as calibration_spark
 
 DATASET = dbutils.widgets.get("dataset")
@@ -553,10 +557,82 @@ def ff_frames():
     return {name: per_series(pd.concat(parts, ignore_index=True)) for name, parts in out.items()}
 
 
+PROFILE_FLOOR, KAPPA = 0.1, 10
+
+
+def profile_quantiles(e, lv, lam):
+    """
+    q_lo, q_hi (N, H) of the default conformal fit (coverage.target "series", one pool) on scores e (N, W, H) at level
+    lv, in three forms of the pool's step profile applied to each series' steps-pooled tail s: ratio, the current form,
+    lam s g(k) / all + (1 - lam) g(k) (all guarded at |all| > 1e-9); floor, the same with all floored at
+    PROFILE_FLOOR x the pool's spread (keeping its sign) and the ratio clipped at 0; additive, g(k) + lam (s - all),
+    the form of CQR. g(k) is the pool's tail at step k and all its tail over all steps. Also returns how often the
+    floor and the clip apply.
+    """
+    n, w, h = e.shape
+    g_lo, g_hi, _ = conformal.tail_quantiles(e.reshape(-1, h), lv)          # (H,): the pool per step
+    all_lo, all_hi, _ = conformal.tail_quantiles(e.reshape(-1), lv)        # the pool over all steps
+    s_lo, s_hi, _ = conformal.tail_quantiles(e.reshape(n, -1).T, lv)        # (N,): each series over its steps
+    all_lo, all_hi = float(all_lo), float(all_hi)
+    q = {}
+    r_lo = g_lo / all_lo if abs(all_lo) > 1e-9 else np.ones(h)
+    r_hi = g_hi / all_hi if abs(all_hi) > 1e-9 else np.ones(h)
+    q["ratio"] = (lam * s_lo[:, None] * r_lo + (1 - lam) * g_lo, lam * s_hi[:, None] * r_hi + (1 - lam) * g_hi)
+    spread = max(all_hi - all_lo, 1e-9)
+    den_lo = (np.sign(all_lo) or -1.0) * max(abs(all_lo), PROFILE_FLOOR * spread)
+    den_hi = (np.sign(all_hi) or 1.0) * max(abs(all_hi), PROFILE_FLOOR * spread)
+    f_lo, f_hi = np.clip(g_lo / den_lo, 0.0, None), np.clip(g_hi / den_hi, 0.0, None)
+    q["floor"] = (lam * s_lo[:, None] * f_lo + (1 - lam) * g_lo, lam * s_hi[:, None] * f_hi + (1 - lam) * g_hi)
+    q["additive"] = (g_lo + lam * (s_lo - all_lo)[:, None], g_hi + lam * (s_hi - all_hi)[:, None])
+    triggers = {
+        "all_lo": round(all_lo, 4), "all_hi": round(all_hi, 4),
+        "floor_lo": bool(abs(all_lo) < PROFILE_FLOOR * spread), "floor_hi": bool(abs(all_hi) < PROFILE_FLOOR * spread),
+        "negative_ratio_steps_lo": int((r_lo < 0).sum()), "negative_ratio_steps_hi": int((r_hi < 0).sum()),
+        "ratio_range_lo": [round(float(r_lo.min()), 3), round(float(r_lo.max()), 3)],
+        "ratio_range_hi": [round(float(r_hi.min()), 3), round(float(r_hi.max()), 3)],
+    }
+    return q, triggers
+
+
+def profile_frames():
+    """The forms of profile_quantiles for every model (method conformal), held out; and their triggers."""
+    rows = spark.table(f"{PREFIX}_default_evaluation_output_calibration").filter(F.col("clip_lower").isNotNull()) \
+        .select("clip_lower").limit(1).collect()
+    clip = float(rows[0][0]) if rows else None
+    ev = spark.table(f"{PREFIX}_evaluation_output").filter(
+        (F.col("run_id") == run_id) & (F.col("metric_name") == "smape")).select(
+        "unique_id", "model", "backtest_window_start_date", "forecast", "actual")
+    out, triggers = {}, {}
+    for model in sorted(r["model"] for r in ev.select("model").distinct().collect()):
+        cube_ids, cube_y, cube_yhat = backtest_arrays(ev.filter(F.col("model") == model))
+        keep = [i for i, u in enumerate(cube_ids) if (model, u) in point.index and u in classes.index]
+        ids = cube_ids[keep]
+        sigma = classes.loc[ids, "sigma"].to_numpy(dtype=float)
+        e = (cube_y[keep] - cube_yhat[keep]) / sigma[:, None, None]
+        lam = e.shape[1] / (e.shape[1] + KAPPA)
+        yhat = np.stack([np.asarray(point.loc[(model, u)], dtype=float) for u in ids])
+        bounds = {v: {} for v in ("ratio", "floor", "additive")}
+        triggers[model] = {}
+        for lv in LEVELS:
+            q, triggers[model][str(lv)] = profile_quantiles(e, lv, lam)
+            for v, (ql, qh) in q.items():
+                bounds[v][lv] = conformal.finalize_bounds(yhat + sigma[:, None] * ql, yhat + sigma[:, None] * qh, clip)
+        for v, by_level in bounds.items():
+            frame = pd.DataFrame({"unique_id": ids, "model": model})
+            for lv, (lo, hi) in by_level.items():
+                frame[f"y_lo_{lv}"], frame[f"y_hi_{lv}"] = list(lo), list(hi)
+            out.setdefault(f"profile_{v}", []).append(frame)
+    return {name: per_series(pd.concat(parts, ignore_index=True)) for name, parts in out.items()}, triggers
+
+
 frames.update(ff_frames())
+profiles, step_profile = profile_frames()
+frames.update(profiles)
 rng = np.random.default_rng(SEED)
 results = {name: summarize(df) for name, df in frames.items()}
 paired = {name: bootstrap(df, frames["default"], rng) for name, df in frames.items() if name != "default"}
+for name in ("profile_floor", "profile_additive"):
+    paired[f"{name}_vs_ratio"] = bootstrap(frames[name], frames["profile_ratio"], rng)
 
 for lv in LEVELS:
     print(f"--- level {lv}: coverage / msis / worst ABC x XYZ gap")
@@ -569,4 +645,5 @@ for lv in LEVELS:
 dbutils.notebook.exit(json.dumps({
     "dataset": DATASET, "volume": SET["volume"], "keys": keys, "series": int(train["unique_id"].nunique()), "h": H,
     "windows": W, "seed": SEED, "run_id": run_id, "timings": timings, "calibration": calibration,
-    "merged_into_other": merged, "heldout": results, "paired_vs_default": paired}, default=str))
+    "merged_into_other": merged, "heldout": results, "paired_vs_default": paired, "step_profile": step_profile},
+    default=str))
