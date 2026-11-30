@@ -1310,8 +1310,11 @@ driver must be on-demand (`{cpu_availability_attributes}`):
 ```
 
 If the user prefers **serverless CPU**, omit `job_clusters`, replace `job_cluster_key` with `"environment_key": "Default"`,
-and add `"environments": [{"environment_key": "Default", "spec": {"client": "4"}}]`. On serverless, the calibration
-writes its intermediate results to temporary tables `{use_case}_pi_tmp_*`, which it drops at the end.
+and add `"environments": [{"environment_key": "Default", "spec": {"client": "6"}}]` (the latest serverless environment
+version). The calibration caches its intermediate results where the compute allows it: on serverless, DataFrame
+caching needs environment version 5 or later and the workspace preview that enables it. Without it, the calibration
+writes them to temporary tables `{use_case}_pi_tmp_*` instead and drops them at the end; a run that crashes can leave
+some behind, which can be dropped by hand.
 
 **Orchestrating job.** One "Run Job" task per forecast job created in Step 5b (main and non-forecastable), with no
 dependencies between them so that they run in parallel, and a "Run Job" task for Job 6 that depends on all of them.
