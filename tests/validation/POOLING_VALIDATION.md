@@ -188,7 +188,9 @@ MSIS; the worst ABC x XYZ class is over classes with at least 30 series.
 **Scale** (`pi_scale_calibration.py`): `calibrate_intervals` on 1M series x 2 models (h = 7, 3 windows)
 took 7.8 minutes on 4 x i3.2xlarge, including the calibrated scoring intervals; 100k took 3 minutes. Row counts are
 exact and no interval is NULL. The synthetic CrostonSBA backtest coverage is 0.788 / 0.936 (former: 0.827 / 0.944),
-another sign that the default conformal target runs narrow.
+another sign that the default conformal target runs narrow. Rerun with the current default (`coverage.target: series`,
+run 295527382293539 on commit 389219a, same cluster): 7.2 minutes (430.6 s), row counts exact and no interval NULL,
+CrostonSBA 0.826 / 0.945 and AutoETS (CQR) 0.800 / 0.950.
 
 **Implications for the plan.** Fix the default conformal target first and re-run these two datasets; then run the
 other datasets.
