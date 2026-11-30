@@ -216,7 +216,7 @@ def fit_plan(pi_conf, has_band: bool, model: Optional[str] = None) -> dict:
     cov = pi_conf["coverage"]
     method = model_method(pi_conf, model)
     if method in ("native", "cqr") and not has_band:
-        _logger.warning(f"prediction_intervals method {method!r} for {model or 'the model'} needs a native band "
+        _logger.warning(f"calibration method {method!r} for {model or 'the model'} needs a native band "
                         "it does not have; falling back to conformal calibration of its residuals.")
     kind = "conformal" if not has_band or method == "conformal" else ("native" if method == "native" else "cqr")
     if kind == "cqr":

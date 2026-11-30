@@ -147,7 +147,7 @@ class IntervalCalibrator:
         train = self.train()
         missing = [c for c in extra_cols if c not in train.columns]
         if missing:
-            raise ConfigurationError(f"prediction_intervals.coverage.group_col: column(s) {missing} "
+            raise ConfigurationError(f"settings.coverage.group_col: column(s) {missing} "
                                      "not found in train_data")
         min_target = train.agg(min(col(target))).collect()[0][0]
         train = self.feature_train(train, extra_cols)
@@ -219,7 +219,7 @@ class IntervalCalibrator:
         known = set(runs)
         unknown_methods = set(pi.method_by_model) - known
         if unknown_methods:
-            _logger.warning("prediction_intervals.method_by_model names models that are not calibrated, ignored: "
+            _logger.warning("settings.method_by_model names models that are not calibrated, ignored: "
                             f"{', '.join(sorted(unknown_methods))}.")
         materializer = self.materializer()
         try:

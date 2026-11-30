@@ -74,19 +74,19 @@ def _map_pooling(user: Dict[str, Any]) -> Dict[str, Any]:
     cov = dict(user.get("coverage") or {})
     if "pool" in user:
         if user["pool"] not in ("marginal", "group"):
-            raise ConfigurationError(f"prediction_intervals.pool must be 'marginal' or 'group', got {user['pool']!r}")
+            raise ConfigurationError(f"settings.pool must be 'marginal' or 'group', got {user['pool']!r}")
         if "cqr_pool" in user:
-            raise ConfigurationError("prediction_intervals: give pool or cqr_pool, not both")
+            raise ConfigurationError("settings: give pool or cqr_pool, not both")
         user["cqr_pool"] = user.pop("pool")
     if "group_col" in user:
         if "group_col" in cov:
-            raise ConfigurationError("prediction_intervals: give group_col or coverage.group_col, not both")
+            raise ConfigurationError("settings: give group_col or coverage.group_col, not both")
         cov["group_col"] = user.pop("group_col")
     user["coverage"] = cov
     pool = user.get("cqr_pool", DEFAULT_PREDICTION_INTERVALS["cqr_pool"])
     if (pool == "group") != (cov.get("group_col") is not None):
         raise ConfigurationError(
-            "prediction_intervals: pool='group' needs group_col, and group_col needs pool='group'")
+            "settings: pool='group' needs group_col, and group_col needs pool='group'")
     return user
 
 
@@ -105,15 +105,15 @@ def resolve_prediction_intervals_conf(
         user = OmegaConf.to_container(conf, resolve=True)
     else:
         user = dict(conf)
-    _check_keys(user, {**DEFAULT_PREDICTION_INTERVALS, "pool": None, "group_col": None}, "prediction_intervals")
+    _check_keys(user, {**DEFAULT_PREDICTION_INTERVALS, "pool": None, "group_col": None}, "settings")
     user = _map_pooling(user)
     if "method_by_model" in user and user["method_by_model"] is None:
         user["method_by_model"] = {}
     if not isinstance(user.get("method_by_model", {}), dict):
         raise ConfigurationError(
-            f"prediction_intervals.method_by_model must map model names to methods, got {user['method_by_model']!r}")
+            f"settings.method_by_model must map model names to methods, got {user['method_by_model']!r}")
     if user.get("coverage") is not None:
-        _check_keys(user["coverage"], DEFAULT_PREDICTION_INTERVALS["coverage"], "prediction_intervals.coverage")
+        _check_keys(user["coverage"], DEFAULT_PREDICTION_INTERVALS["coverage"], "settings.coverage")
 
     merged = OmegaConf.merge(OmegaConf.create(DEFAULT_PREDICTION_INTERVALS), OmegaConf.create(user))
     pi = OmegaConf.to_container(merged, resolve=True)
@@ -123,63 +123,63 @@ def resolve_prediction_intervals_conf(
     if pi["quantiles"] is not None:
         pi["levels"] = None
     elif pi["levels"] is None:
-        raise ConfigurationError("prediction_intervals: set `levels` or `quantiles`")
+        raise ConfigurationError("settings: set `levels` or `quantiles`")
     if pi["levels"] is not None:
         if not pi["levels"]:
-            raise ConfigurationError("prediction_intervals.levels must not be empty")
+            raise ConfigurationError("settings.levels must not be empty")
         for level in pi["levels"]:
             _check_level(level, "levels")
     else:
         if not pi["quantiles"]:
-            raise ConfigurationError("prediction_intervals.quantiles must not be empty")
+            raise ConfigurationError("settings.quantiles must not be empty")
         for q in pi["quantiles"]:
             if not _is_number(q) or not 0 < q < 1:
                 raise ConfigurationError(
-                    f"prediction_intervals.quantiles must be numbers in (0, 1), got {q!r}")
+                    f"settings.quantiles must be numbers in (0, 1), got {q!r}")
         # Intervals are central: every quantile other than the median needs its mirror 1 - q.
         qs = {round(float(q), 6) for q in pi["quantiles"]}
         unpaired = sorted(q for q in qs if q != 0.5 and round(1 - q, 6) not in qs)
         if unpaired:
             raise ConfigurationError(
-                f"prediction_intervals.quantiles must come in central pairs (q and 1 - q); missing the mirror of "
+                f"settings.quantiles must come in central pairs (q and 1 - q); missing the mirror of "
                 f"{unpaired}")
 
     for key, choices in _CHOICES.items():
         if pi[key] not in choices:
             raise ConfigurationError(
-                f"prediction_intervals.{key} must be one of {', '.join(sorted(choices))}, got {pi[key]!r}")
+                f"settings.{key} must be one of {', '.join(sorted(choices))}, got {pi[key]!r}")
     for name, method in pi["method_by_model"].items():
         if method not in _CHOICES["method"]:
             raise ConfigurationError(
-                f"prediction_intervals.method_by_model[{name!r}] must be one of "
+                f"settings.method_by_model[{name!r}] must be one of "
                 f"{', '.join(sorted(_CHOICES['method']))}, got {method!r}")
     if pi["cqr_score"] == "scaled" and pi["cqr_pool"] == "series":
         # Near-zero native half-widths make the per-series scaled score blow up.
-        raise ConfigurationError("prediction_intervals: cqr_score 'scaled' cannot be combined with cqr_pool 'series'")
+        raise ConfigurationError("settings: cqr_score 'scaled' cannot be combined with cqr_pool 'series'")
 
     if cov["target"] not in _COVERAGE_TARGETS:
         raise ConfigurationError(
-            f"prediction_intervals.coverage.target must be one of {', '.join(sorted(_COVERAGE_TARGETS))}, "
+            f"settings.coverage.target must be one of {', '.join(sorted(_COVERAGE_TARGETS))}, "
             f"got {cov['target']!r}")
     group_col = cov["group_col"]
     if not (group_col is None or isinstance(group_col, str)
             or (isinstance(group_col, list) and group_col and all(isinstance(c, str) for c in group_col))):
         raise ConfigurationError(
-            "prediction_intervals.coverage.group_col must be 'auto', a column name, a list of column names, or null")
+            "settings.coverage.group_col must be 'auto', a column name, a list of column names, or null")
     if group_col is None and (cov["target"] == "group" or pi["cqr_pool"] == "group"):
         raise ConfigurationError(
-            "prediction_intervals.coverage.group_col is required when coverage.target or cqr_pool is 'group'")
+            "settings.coverage.group_col is required when coverage.target or cqr_pool is 'group'")
     if not (isinstance(cov["min_scores_per_group"], int) and not isinstance(cov["min_scores_per_group"], bool)
             and cov["min_scores_per_group"] >= 1):
-        raise ConfigurationError("prediction_intervals.coverage.min_scores_per_group must be an integer >= 1")
+        raise ConfigurationError("settings.coverage.min_scores_per_group must be an integer >= 1")
     if not _is_number(cov["shrinkage_kappa"]) or cov["shrinkage_kappa"] <= 0:
-        raise ConfigurationError("prediction_intervals.coverage.shrinkage_kappa must be a positive number")
+        raise ConfigurationError("settings.coverage.shrinkage_kappa must be a positive number")
     if cov["pool_horizon"] not in ("auto", True, False):
-        raise ConfigurationError("prediction_intervals.coverage.pool_horizon must be 'auto', true or false")
+        raise ConfigurationError("settings.coverage.pool_horizon must be 'auto', true or false")
 
     clip = pi["clip_lower"]
     if not (clip in ("auto", "none") or _is_number(clip)):
-        raise ConfigurationError("prediction_intervals.clip_lower must be 'auto', 'none' or a number")
+        raise ConfigurationError("settings.clip_lower must be 'auto', 'none' or a number")
 
     return OmegaConf.create(pi)
 

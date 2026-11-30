@@ -465,6 +465,14 @@ def test_unsupported_freq_raises_before_any_work(configured):
         configured(freq="Q")
 
 
+def test_errors_name_the_settings_argument(configured):
+    """Users pass the calibration block as settings=, so the error messages name it settings."""
+    with pytest.raises(ConfigurationError, match=r"^settings\.coverage\.target must be one of"):
+        configured(settings={"coverage": {"target": "store"}})
+    with pytest.raises(ConfigurationError, match=r"^Unknown key\(s\) in settings: levls"):
+        configured(settings={"levls": [80]})
+
+
 def test_freq_is_required():
     """freq sets the season length of each series' scale: there is no default to fall back on silently."""
     with pytest.raises(TypeError, match="freq"):
