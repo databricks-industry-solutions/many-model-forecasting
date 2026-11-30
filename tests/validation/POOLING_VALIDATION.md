@@ -287,42 +287,6 @@ CrostonSBA aside, where it rises toward over-coverage) and WIS lower. It is not 
 Traffic and EPF, so it does not become a default. The docs and Skill 4 Step 3f now recommend `pool="group",
 group_col="auto"` for intermittent demand data, and never for targets that are not volumes; one pool stays the default.
 
-cat <<'EOF'
-
-## Held-out coverage of the calibrated intervals, per dataset
-
-The default calibration (one pool) against the native bands, on the held-out last horizon of each series, with the
-same runs as the pooling study: mean over the runs (seeds 7, 11 and 23 at 3 windows, and seed 7 at 6 windows; Car
-Parts has no 6-window run), up to 2,000 series per dataset. CQR corrects the native bands of the models that have
-them; the models without native intervals get conformal intervals. MSIS is scaled by each series' seasonal-naive
-error and averaged over series (Web Traffic AutoETS has a few exploding forecasts, so its mean MSIS is not
-meaningful). Produced from `results/pi_pooling_*.json`.
-
-EOF
-
-
-python3 /tmp/pooling_scripts/coverage_table.py
-
-cat <<'EOF'
-
-- **At 95%** the calibrated intervals cover 0.94-0.97 on 8 of the 11 datasets. They are under on Electricity
-  (0.88-0.89), on Traffic for SeasonalNaive and WindowAverage (0.89, 0.91) and on EPF for SeasonalNaive (0.91).
-- **At 80%** they cover 0.78-0.86. They over-cover on the zero-heavy datasets (Car Parts, London, Online Retail for
-  the CQR models: 0.83-0.86), where many actuals equal the clipped lower bound of 0, and under-cover on Electricity
-  (0.74-0.76) and on Traffic for SeasonalNaive (0.75).
-- **The native bands are off in both directions**: too wide on intermittent and spiky data (M5 SeasonalNaive 0.90 at
-  80%, Online Retail 0.93, Web Traffic 0.92-0.95, Traffic AutoETS 0.95), too narrow elsewhere (M4 AutoETS 0.885 at
-  95%, Electricity AutoETS 0.82, EPF SeasonalNaive 0.84). CQR brings them toward nominal and lowers MSIS (Online Retail
-  AutoETS 54 to 35, M5 SeasonalNaive 19 to 13, Traffic AutoETS 18 to 10); where the native bands are already close
-  (Hospital, EPF AutoETS) MSIS stays within 0.3.
-- **Where the held-out horizon is harder than the backtest windows**, the calibration, fitted on the backtest, cannot
-  see it: on Electricity and on Traffic every method is under nominal, and for Traffic SeasonalNaive and Electricity
-  SeasonalNaive at 80% the calibrated coverage is lower than the native one (0.892 to 0.745, 0.759 to 0.735).
-- **Conformal intervals** (models without native intervals) cover 0.78-0.84 at 80% and 0.94-0.96 at 95% on the volume
-  datasets, close to the CQR models of the same dataset, and are under on Electricity and Traffic like them.
-EOF
-
-
 ## Held-out coverage of the calibrated intervals, per dataset
 
 The default calibration (one pool) against the native bands, on the held-out last horizon of each series, with the
