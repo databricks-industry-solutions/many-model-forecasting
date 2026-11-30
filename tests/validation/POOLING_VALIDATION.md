@@ -121,8 +121,13 @@ errors may group differently.
 2. **Add a Monash `.tsf` loader** in the notebook (download from Zenodo, parse to long format with dates), and a
    CSV loader for the `tsibbledata` exports.
 3. **One job per dataset**, in parallel, on CPU clusters sized like the current run (4 workers; 8 for M5 and
-   Weather). Results to `tests/validation/results/pi_pooling_<dataset>.json`.
-4. **A summary notebook** that reads every result file and produces one table per hypothesis, plus the decision.
+   Weather). Each task returns its results as JSON (`dbutils.notebook.exit`).
+4. **A summary** of every task's results: one table per hypothesis, plus the decision.
+
+**Where the results are.** The notebooks' raw JSON outputs are not kept in the repository: the tables in this document
+are their summaries. Each section names the job run and the commit it ran on; to regenerate a result, run the notebook
+with the same widgets (`dataset`, `windows`, `seed`, and `reuse=true` to read the forecast tables of an earlier run
+instead of forecasting again).
 
 Rough cost: the statsforecast backtests dominate (about 15 minutes per 2,000 daily series on 4 workers); the
 calibrations take a few minutes each. Eleven datasets, 3 seeds, 3 and 6 windows: about a day of cluster time,
@@ -141,9 +146,8 @@ run in parallel.
 
 ## Inputs from the first run (M5 and M4 monthly)
 
-`pi_calibration_coverage.py` on 2,000 series per dataset, 3 backtest windows, commit 81e5c9b (results in
-`results/pi_calibration_coverage_*.json`). Held-out coverage / MSIS; the worst ABC x XYZ class is over classes with at
-least 30 series.
+`pi_calibration_coverage.py` on 2,000 series per dataset, 3 backtest windows, commit 81e5c9b. Held-out coverage /
+MSIS; the worst ABC x XYZ class is over classes with at least 30 series.
 
 **M5 (daily retail, h = 28)**
 
@@ -181,7 +185,7 @@ least 30 series.
   quantile of |e| rather than its mean), or the former target for conformal models.
 - ABC x XYZ changes little on M4 (abc_xyz is identical to former for the CQR models, which pool the same way).
 
-**Scale** (`results/pi_calibration_scale_*.json`): `calibrate_intervals` on 1M series x 2 models (h = 7, 3 windows)
+**Scale** (`pi_scale_calibration.py`): `calibrate_intervals` on 1M series x 2 models (h = 7, 3 windows)
 took 7.8 minutes on 4 x i3.2xlarge, including the calibrated scoring intervals; 100k took 3 minutes. Row counts are
 exact and no interval is NULL. The synthetic CrostonSBA backtest coverage is 0.788 / 0.936 (former: 0.827 / 0.944),
 another sign that the default conformal target runs narrow.
@@ -190,17 +194,17 @@ another sign that the default conformal target runs narrow.
 other datasets.
 
 **Done:** `pi_scale_candidates.py` compared scale statistics and weights on the same backtests, and the per-series
-tail shrinkage over one pool (`coverage.target: series`) won; it is now the default. The rerun with it
-(`results/pi_calibration_coverage_*_series_default.json`) gives, held-out at 80% / 95%: M4 monthly WindowAverage
+tail shrinkage over one pool (`coverage.target: series`) won; it is now the default. The rerun of
+`pi_calibration_coverage.py` with it gives, held-out at 80% / 95%: M4 monthly WindowAverage
 0.763 / 0.935 (was 0.707 / 0.850), CrostonSBA on M5 0.797 / 0.952, and the CQR models unchanged. ABC x XYZ is now the
 same method pooled per class, so the pooling study compares `default` and `abc_xyz` directly. Add the series-scale decile and the AX class to the conditional-coverage report, since that is where
 the default and ABC x XYZ differ on M5.
 
 ## First pass (seed 7, 3 windows)
 
-Job run 783821921772758 on commit 9074796; results in `results/pi_pooling_<dataset>_s7_w3.json`. 11 of 12 datasets ran;
-FRED-MD failed with HTTP 403 (the download now sends a User-Agent; retry in the next pass). Paired differences are
-against `default`, with 95% bootstrap intervals over series.
+Job run 783821921772758 on commit 9074796. 11 of 12 datasets ran; FRED-MD failed with HTTP 403 (the download now sends
+a User-Agent; retry in the next pass). Paired differences are against `default`, with 95% bootstrap intervals over
+series.
 
 **H1, marginal coverage of the default.** Within 2-3 points of nominal on 9 datasets. Exceptions: Electricity (0.70-0.73
 at 80%, 0.85-0.87 at 95%, native bands included: the held-out day is harder than the backtest days) and Traffic
@@ -250,11 +254,10 @@ volume data (mainly for models without native intervals), never for rates or pri
 ## Second pass (seeds 11 and 23 at 3 windows, seed 7 at 6 windows) and decision
 
 Run 973983404032747 on commit 6e56c66 (with the calibration fixes) and the notebook of 521696e, which adds the paired
-bootstrap of the series-scale decile gap; results in `results/pi_pooling_<dataset>_s<seed>_w<windows>.json`. 32 of 35
-tasks ran; FRED-MD still returns HTTP 403 from Databricks and is dropped. Car Parts (51 months) has no 6-window run.
-Hospital, Electricity, Tourism, Traffic and EPF have fewer series than the sample size, so their seeds use the same
-series and give the same numbers: the seed replication concerns M5, Car Parts, Web Traffic, London, Online Retail and
-M4 monthly.
+bootstrap of the series-scale decile gap. 32 of 35 tasks ran; FRED-MD still returns HTTP 403 from Databricks and is
+dropped. Car Parts (51 months) has no 6-window run. Hospital, Electricity, Tourism, Traffic and EPF have fewer series
+than the sample size, so their seeds use the same series and give the same numbers: the seed replication concerns M5,
+Car Parts, Web Traffic, London, Online Retail and M4 monthly.
 
 **ABC x XYZ against the default, per dataset** (paired differences, mean over the 3- and 6-window runs; "gap" is the
 worst group's shortfall below nominal, on ABC x XYZ classes and on series-scale deciles):
@@ -294,7 +297,7 @@ same runs as the pooling study: mean over the runs (seeds 7, 11 and 23 at 3 wind
 Parts has no 6-window run), up to 2,000 series per dataset. CQR corrects the native bands of the models that have
 them; the models without native intervals get conformal intervals. MSIS is scaled by each series' seasonal-naive
 error and averaged over series (Web Traffic AutoETS has a few exploding forecasts, so its mean MSIS is not
-meaningful). Produced from `results/pi_pooling_*.json`.
+meaningful). Computed from the runs of the two passes above.
 
 | Dataset | Model (method) | Native 80 / 95 | Calibrated 80 / 95 | MSIS 95: native → calibrated | Runs |
 |---|---|---|---|---|---|
@@ -357,7 +360,7 @@ from its own absolute errors per horizon step with `np.quantile`, symmetric arou
 no pooling across series, no finite-sample correction and no clipping. `pi_calibration_coverage.py` rebuilds both
 from the same backtests as the pooling study (`ff_error`, `ff_dist`, with all windows, and `_w2` with the last 2, the
 foundationforecast default) and scores them on the same held-out horizon and series (run 227981881494839, seed 7,
-results in `results/pi_ff_baseline_*.json`). Mean coverage 80 / 95 over the 3 models of each dataset; in brackets,
+with `reuse=true`). Mean coverage 80 / 95 over the 3 models of each dataset; in brackets,
 the median over models of the WIS relative to the default.
 
 
@@ -420,7 +423,7 @@ one pool, λ = W / (W + 10)) from the backtests of the pooling study, and scores
 `profile_ratio`, the form before this study (at run time it equals the default's intervals for the models whose
 default method is conformal); `profile_floor`, the ratio with its denominator floored at 0.1 × the pool's spread
 (all_hi − all_lo), keeping its sign, and clipped at 0; and `profile_additive`. Run 500250689098840, seed 7, 3 and 6
-windows, results in `results/pi_step_profile_*.json`.
+windows, with `reuse=true`.
 
 **Coverage 80 / 95 (mean over the 3 models) and WIS relative to the ratio (mean over models)**
 

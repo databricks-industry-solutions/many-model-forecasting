@@ -4,7 +4,8 @@ End-to-end validation of the native and calibrated prediction intervals on Datab
 format), run as one-off jobs on a workspace; they install `mmf_sa` from the branch named in their requirements. They
 are not part of the unit test suite. `pi_scale_candidates.py` also imports the numpy reference of the calibration
 (`tests/unit/calibration_reference.py`), which is not in `mmf_sa`: run it from a checkout of the repository, e.g. a Git
-folder.
+folder. Each notebook returns its results as JSON (`dbutils.notebook.exit`); they are not kept in the
+repository, and `POOLING_VALIDATION.md` has their summaries, with the job run of each.
 
 | Notebook | What it checks |
 |---|---|
