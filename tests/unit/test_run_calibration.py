@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from omegaconf import OmegaConf
 
-from mmf_sa.intervals.calibration_config import check_supported, resolve_prediction_intervals_conf
+from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
     finalize_bounds, fit_plan, interval_metrics, residual_bounds, windows_for_finite_bounds, wis_from_metrics,
 )
@@ -234,12 +234,10 @@ def test_rejects_bad_inputs(cubes):
         calibrate_model(y, yhat, sigma, _pi(), native={80: (native[80][0][:, :2], native[80][1][:, :2])})
 
 
-@pytest.mark.parametrize("overrides, message", [
-    ({"recency_decay": 0.9}, "recency_decay"),
-])
-def test_unsupported_settings(overrides, message):
-    with pytest.raises(ConfigurationError, match=message):
-        check_supported(_pi(**overrides))
+def test_recency_decay_is_not_a_setting():
+    """Not implemented, so not accepted: an unknown key, as any other."""
+    with pytest.raises(ConfigurationError, match="Unknown key.*recency_decay"):
+        _pi(recency_decay=0.9)
 
 
 @pytest.mark.parametrize("overrides, message", [

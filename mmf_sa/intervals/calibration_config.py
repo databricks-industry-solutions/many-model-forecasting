@@ -37,7 +37,6 @@ DEFAULT_PREDICTION_INTERVALS: Dict[str, Any] = {
         "pool_horizon": "auto",
     },
     "score": "signed_normalized",
-    "recency_decay": None,
     "clip_lower": "auto",
     "output_format": "quantile_map",
 }
@@ -178,9 +177,6 @@ def resolve_prediction_intervals_conf(
     if cov["pool_horizon"] not in ("auto", True, False):
         raise ConfigurationError("prediction_intervals.coverage.pool_horizon must be 'auto', true or false")
 
-    decay = pi["recency_decay"]
-    if decay is not None and (not _is_number(decay) or not 0 < decay <= 1):
-        raise ConfigurationError("prediction_intervals.recency_decay must be null or a number in (0, 1]")
     clip = pi["clip_lower"]
     if not (clip in ("auto", "none") or _is_number(clip)):
         raise ConfigurationError("prediction_intervals.clip_lower must be 'auto', 'none' or a number")
@@ -201,12 +197,6 @@ def resolve_clip_lower(clip_lower, min_target: float):
     if clip_lower == "auto":
         return 0.0 if min_target >= 0 else None
     return float(clip_lower)
-
-
-def check_supported(pi_conf) -> None:
-    """Raises ConfigurationError for settings that are validated but not implemented yet."""
-    if pi_conf.get("recency_decay") is not None:
-        raise ConfigurationError("prediction_intervals.recency_decay is not supported yet")
 
 
 def model_method(pi_conf, model: Optional[str] = None) -> str:

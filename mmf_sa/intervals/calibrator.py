@@ -22,7 +22,7 @@ from pyspark.sql.window import Window
 from mmf_sa.exceptions import ConfigurationError
 from mmf_sa.intervals import spark as calibration_spark
 from mmf_sa.intervals.calibration_config import (
-    check_supported, model_method, resolve_clip_lower, resolve_prediction_intervals_conf,
+    model_method, resolve_clip_lower, resolve_prediction_intervals_conf,
 )
 from mmf_sa.intervals.calibration_scoring import (
     CORRECTION_FIELDS, FALLBACK_COLUMNS, FALLBACK_SIGMA_COLUMN, _metric_name, apply_joined_corrections,
@@ -207,7 +207,6 @@ class IntervalCalibrator:
         Returns: {"tables": {...}, "models": {model: summary}}.
         """
         pi = self.pi
-        check_supported(pi)
         gid = self.settings.group_id
         tables = {"calibration": self.table("evaluation_output_calibration"),
                   "interval_metrics": self.table("evaluation_output_interval_metrics"),
