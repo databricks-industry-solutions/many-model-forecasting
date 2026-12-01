@@ -18,6 +18,9 @@
 # MAGIC * `profile_ratio`, `profile_floor`, `profile_additive`: the default conformal fit for every model, with three
 # MAGIC   forms of the pool's step profile (`profile_quantiles`): the former ratio, the ratio with a floored
 # MAGIC   denominator and clipped at 0, and the additive form of CQR. Their triggers are in `step_profile`.
+# MAGIC * `floor_0p01`, `floor_0p03`, `floor_0p05`: the default with each series' scale smoothly floored,
+# MAGIC   sigma = sqrt(MAE^2 + (epsilon level)^2) (`coverage.scale_floor`); the distribution of MAE / level is in
+# MAGIC   `scale_ratio`.
 # MAGIC
 # MAGIC With `reuse` set, the forecasts and calibrations of an earlier run with the same dataset, windows and seed are
 # MAGIC read from their tables instead of being recomputed.
@@ -66,6 +69,7 @@ from pyspark.sql import functions as F
 from mmf_sa import calibrate_intervals, run_forecast
 from mmf_sa.intervals import conformal
 from mmf_sa.intervals import spark as calibration_spark
+from mmf_sa.intervals.features import FEATURE_PERIODS, SEASON_LENGTH
 
 DATASET = dbutils.widgets.get("dataset")
 N_SERIES, W = int(dbutils.widgets.get("n_series")), int(dbutils.widgets.get("windows"))
@@ -386,9 +390,14 @@ CONFIGS = {"default": {}, "abc_xyz": {"pool": "group", "group_col": "auto"},
            "sb_class": {"pool": "group", "group_col": "sb_class"}}
 if keys:
     CONFIGS["keys"] = {"pool": "group", "group_col": keys}
+# The smooth floor of each series' scale, sigma = sqrt(MAE^2 + (epsilon level)^2) (coverage.scale_floor).
+SCALE_FLOORS = (0.01, 0.03, 0.05)
+for eps in SCALE_FLOORS:
+    CONFIGS[f"floor_{str(eps).replace('.', 'p')}"] = {"coverage": {"scale_floor": eps}}
 calibration, merged = {}, {}
 for name, kwargs in CONFIGS.items():
-    if REUSE:
+    # With reuse, a configuration whose tables an earlier run wrote is read, not calibrated again.
+    if REUSE and spark.catalog.tableExists(f"{PREFIX}_{name}_scoring_output_intervals"):
         pools = spark.table(f"{PREFIX}_{name}_evaluation_output_calibration").select("model", "unique_id", "pool_key") \
             .distinct().toPandas()
         merged[name] = {m: round(float((g["pool_key"] == "__other__").mean()), 3) for m, g in pools.groupby("model")}
@@ -634,6 +643,31 @@ paired = {name: bootstrap(df, frames["default"], rng) for name, df in frames.ite
 for name in ("profile_floor", "profile_additive"):
     paired[f"{name}_vs_ratio"] = bootstrap(frames[name], frames["profile_ratio"], rng)
 
+def scale_ratios():
+    """
+    The distribution of each series' scale relative to its level, MAE / mean |y| over the history the calibration
+    uses (coverage.scale_floor 0): which series a floor epsilon changes (by 5% or more below 3 epsilon).
+    """
+    train = spark.table(f"{PREFIX}_train").select(F.col("unique_id").cast("string").alias("unique_id"),
+                                                  F.to_timestamp("ds").alias("ds"), F.col("y").cast("double"))
+    first = (spark.table(f"{PREFIX}_evaluation_output").filter(F.col("run_id") == run_id)
+             .groupBy("unique_id").agg(F.min("backtest_window_start_date").alias("_first_window")))
+    feats = calibration_spark.series_features(train, first, "unique_id", "ds", "y", SEASON_LENGTH[FREQ],
+                                              FEATURE_PERIODS[FREQ]).toPandas()
+    feats = feats[feats["level"] > 0]
+    ratio = (feats["sigma"] / feats["level"]).to_numpy(dtype=float)
+    out = {"series": int(len(ratio)),
+           "quantiles": {str(q): round(float(np.quantile(ratio, q)), 5) for q in (0.001, 0.01, 0.05, 0.25, 0.5)}}
+    for eps in SCALE_FLOORS:
+        out[f"share_changed_5pct_{eps}"] = round(float(np.mean(ratio < 3 * eps)), 4)
+        out[f"share_below_{eps}"] = round(float(np.mean(ratio < eps)), 4)
+    return out
+
+
+scale_ratio = scale_ratios()
+print(json.dumps(scale_ratio, indent=1))
+
+
 for lv in LEVELS:
     print(f"--- level {lv}: coverage / msis / worst ABC x XYZ gap")
     for name, res in results.items():
@@ -645,5 +679,6 @@ for lv in LEVELS:
 dbutils.notebook.exit(json.dumps({
     "dataset": DATASET, "volume": SET["volume"], "keys": keys, "series": int(train["unique_id"].nunique()), "h": H,
     "windows": W, "seed": SEED, "run_id": run_id, "timings": timings, "calibration": calibration,
-    "merged_into_other": merged, "heldout": results, "paired_vs_default": paired, "step_profile": step_profile},
+    "merged_into_other": merged, "heldout": results, "paired_vs_default": paired, "step_profile": step_profile,
+    "scale_ratio": scale_ratio},
     default=str))
