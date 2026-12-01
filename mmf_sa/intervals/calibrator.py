@@ -155,7 +155,7 @@ class IntervalCalibrator:
         windows = first_window.withColumnRenamed("backtest_window_start_date", "_first_window")
         feats = materializer.cache(calibration_spark.series_features(
             train, windows, gid, date_col, target, SEASON_LENGTH[freq],
-            FEATURE_PERIODS[freq], extra_cols))
+            FEATURE_PERIODS[freq], extra_cols, scale_floor=self.pi.coverage.scale_floor))
         cached = feats
         good = col("sigma").isNotNull() & ~isnan(col("sigma")) & (col("sigma") > 0) & (col("sigma") < float("inf"))
         n_bad = feats.filter(~good).count()
@@ -195,7 +195,7 @@ class IntervalCalibrator:
         # No backtest window: the history is the series' last FEATURE_PERIODS points.
         end = rest.withColumn("_first_window", lit("9999-12-31").cast(TimestampType()))
         computed = calibration_spark.series_features(train, end, gid, date_col, target, SEASON_LENGTH[freq],
-                                                     FEATURE_PERIODS[freq])
+                                                     FEATURE_PERIODS[freq], scale_floor=self.pi.coverage.scale_floor)
         scales = own.unionByName(computed.select(gid, col("sigma").alias(FALLBACK_SIGMA_COLUMN)))
         s = col(FALLBACK_SIGMA_COLUMN)
         return scales.filter(s.isNotNull() & ~isnan(s) & (s > 0) & (s < float("inf")))

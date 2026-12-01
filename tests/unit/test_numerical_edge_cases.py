@@ -275,6 +275,34 @@ def test_a_non_finite_native_bound_gets_null_bounds():
     assert series_bounds(np.full(H, 10.0), native, _corr("cqr", "asymmetric"), 80, 0.0) is None
 
 
+@pytest.mark.parametrize("y, season, floor, expected", [
+    ([5.0] * 30, 7, 0.0, 5.0),                    # constant: no MAE, so the level (today's rule)
+    ([5.0] * 30, 7, 0.03, 0.15),                  # constant, floored: 0.03 x 5
+    ([0.0] * 30, 7, 0.03, 0.0),                   # all zeros: no scale (calibration_features' median fallback)
+    ([8.0, 12.0] * 15, 1, 0.0, 4.0),              # season 1: |12 - 8| = 4 at every step
+    ([8.0, 12.0] * 15, 1, 0.1, np.sqrt(17.0)),    # MAE 4, level 10: sqrt(4^2 + (0.1 x 10)^2)
+])
+def test_scale_floor_by_hand(y, season, floor, expected):
+    """sigma = sqrt(MAE^2 + (floor x level)^2) above 0; the MAE, or the level when it is 0, at 0."""
+    assert series_features(np.array(y), season_length=season, scale_floor=floor)["sigma"] == pytest.approx(expected)
+
+
+def test_scale_floor_leaves_ordinary_scales_almost_unchanged():
+    """A history whose MAE is 10 times the floor x level: sigma changes by 0.5%."""
+    rng = np.random.default_rng(3)
+    y = 100 + rng.normal(0, 10, 365)
+    raw = series_features(y, season_length=7)["sigma"]
+    floor = raw / (10 * np.mean(np.abs(y)))
+    assert series_features(y, season_length=7, scale_floor=floor)["sigma"] == pytest.approx(raw * np.sqrt(1.01))
+
+
+def test_scale_floor_setting():
+    assert resolve_prediction_intervals_conf({}).coverage.scale_floor == 0.0
+    assert resolve_prediction_intervals_conf({"coverage": {"scale_floor": 0.03}}).coverage.scale_floor == 0.03
+    with pytest.raises(Exception, match="scale_floor must be a number >= 0"):
+        resolve_prediction_intervals_conf({"coverage": {"scale_floor": -0.1}})
+
+
 def test_a_series_feature_of_a_near_constant_history_is_tiny_but_positive():
     """A history of 5 plus float noise: its seasonal-naive scale is 1e-8, far below the mean |y|; calibration_features
     keeps it, which is how a tiny scale reaches the pool (see the xfail above)."""

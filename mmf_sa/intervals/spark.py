@@ -188,7 +188,7 @@ def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: b
 
 
 def series_features(train: DataFrame, first_window: DataFrame, series_col: str, date_col: str, target: str,
-                    season_length: int, periods: int, extra_cols=()) -> DataFrame:
+                    season_length: int, periods: int, extra_cols=(), scale_floor: float = 0.0) -> DataFrame:
     """
     Per-series scale and classification features in Spark SQL, as calibration_reference.series_features over the last
     `periods` points before each series' first backtest window (missing or non-finite target values count as 0).
@@ -196,8 +196,9 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
         train (DataFrame): series_col (string), date_col (timestamp), target (double) and extra_cols.
         first_window (DataFrame): series_col and _first_window (timestamp).
         extra_cols: Group columns; each takes the series' first non-null value by date, as a string.
-    Returns: DataFrame: series_col, sigma, volume, cv, adi, cv2 and extra_cols, one row per series of first_window
-        that has training rows.
+        scale_floor (float): coverage.scale_floor, see calibration_reference.series_features.
+    Returns: DataFrame: series_col, sigma, level (the mean |y| of the history), volume, cv, adi, cv2 and
+        extra_cols, one row per series of first_window that has training rows.
     """
     base = train.join(first_window, on=series_col, how="inner")
     ids = base.select(series_col).distinct()
@@ -218,10 +219,15 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
         F.count(positive).alias("_nz"), F.avg(positive).alias("_nz_mean"), F.stddev_pop(positive).alias("_nz_std"))
     out = ids.join(agg, on=series_col, how="left").fillna({"_n": 0, "volume": 0.0, "_nz": 0})
     snaive = F.when(F.col("_n") > season_length, F.col("_snaive")).otherwise(F.lit(0.0))
+    level = F.when(F.col("_n") > 0, F.col("_mean_abs")).otherwise(F.lit(0.0))
+    if scale_floor > 0:
+        sigma = F.sqrt(snaive * snaive + F.pow(F.lit(float(scale_floor)) * level, 2))
+    else:
+        sigma = F.when(snaive > 0, snaive).otherwise(level)
     out = out.select(
         series_col,
-        F.when(snaive > 0, snaive).otherwise(F.when(F.col("_n") > 0, F.col("_mean_abs")).otherwise(F.lit(0.0)))
-        .alias("sigma"),
+        sigma.alias("sigma"),
+        level.alias("level"),
         F.col("volume").cast(DoubleType()).alias("volume"),
         F.when(F.col("_mean") > 0, F.col("_std") / F.col("_mean")).otherwise(F.lit(float("inf"))).alias("cv"),
         (F.col("_n") / F.greatest(F.col("_nz"), F.lit(1))).cast(DoubleType()).alias("adi"),

@@ -27,21 +27,28 @@ from mmf_sa.intervals.features import ABC_SHARES, SB_ADI, SB_CV2
 # --- Features and classes (intervals.spark.series_features, classify) ---------------------------------------------
 
 
-def series_features(y: np.ndarray, season_length: int) -> dict:
+def series_features(y: np.ndarray, season_length: int, scale_floor: float = 0.0) -> dict:
     """
     Scale and classification features of one series' recent history.
     Parameters:
         y (np.ndarray): Target values in time order (e.g. the last 365 days before the first backtest window).
         season_length (int): Season length of the seasonal-naive scale.
-    Returns: dict: sigma (in-sample seasonal-naive MAE, or mean |y| when that is 0), volume, cv,
-        adi (average demand interval) and cv2 (squared CV of non-zero demand).
+        scale_floor (float): coverage.scale_floor, epsilon. With 0, sigma is the in-sample seasonal-naive MAE, or the
+            level (mean |y|) when that is 0. Above 0, sigma = sqrt(MAE^2 + (epsilon level)^2): the MAE, smoothly
+            floored at epsilon times the level, so that a near-constant history cannot give a near-zero scale.
+    Returns: dict: sigma, level (mean |y|), volume, cv, adi (average demand interval) and cv2 (squared CV of
+        non-zero demand).
     """
     y = np.asarray(y, dtype=float)
     snaive_mae = np.mean(np.abs(y[season_length:] - y[:-season_length])) if len(y) > season_length else 0.0
+    level = np.mean(np.abs(y)) if len(y) else 0.0
     nz = y[y > 0]
     mean = y.mean() if len(y) else 0.0
+    sigma = (np.sqrt(snaive_mae ** 2 + (scale_floor * level) ** 2) if scale_floor > 0
+             else snaive_mae if snaive_mae > 0 else level)
     return {
-        "sigma": snaive_mae if snaive_mae > 0 else (np.mean(np.abs(y)) if len(y) else 0.0),
+        "sigma": sigma,
+        "level": level,
         "volume": y.sum(),
         "cv": y.std() / mean if mean > 0 else np.inf,
         "adi": len(y) / max(len(nz), 1),

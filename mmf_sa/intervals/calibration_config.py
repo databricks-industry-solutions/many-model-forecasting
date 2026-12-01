@@ -35,6 +35,9 @@ DEFAULT_PREDICTION_INTERVALS: Dict[str, Any] = {
         "min_scores_per_group": 100,
         "shrinkage_kappa": 10,
         "pool_horizon": "auto",
+        # epsilon of each series' scale sigma = sqrt(MAE^2 + (epsilon level)^2), the seasonal-naive MAE smoothly floored
+        # at epsilon times the series' mean |y|; 0 keeps the MAE (the level when the MAE is 0).
+        "scale_floor": 0.0,
     },
     "score": "signed_normalized",
     "clip_lower": "auto",
@@ -174,6 +177,8 @@ def resolve_prediction_intervals_conf(
         raise ConfigurationError("settings.coverage.min_scores_per_group must be an integer >= 1")
     if not _is_number(cov["shrinkage_kappa"]) or cov["shrinkage_kappa"] <= 0:
         raise ConfigurationError("settings.coverage.shrinkage_kappa must be a positive number")
+    if not _is_number(cov["scale_floor"]) or not 0 <= cov["scale_floor"] < float("inf"):
+        raise ConfigurationError("settings.coverage.scale_floor must be a number >= 0")
     if cov["pool_horizon"] not in ("auto", True, False):
         raise ConfigurationError("settings.coverage.pool_horizon must be 'auto', true or false")
 

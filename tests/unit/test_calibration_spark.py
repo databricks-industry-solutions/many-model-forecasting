@@ -432,7 +432,8 @@ def test_spark_matches_numpy_across_many_buckets(spark, monkeypatch, overrides):
     _compare(spark, ids, y, yhat, sigma, labels, native, _pi(**overrides))
 
 
-def test_spark_series_features_match_numpy(spark):
+@pytest.mark.parametrize("scale_floor", [0.0, 0.05])
+def test_spark_series_features_match_numpy(spark, scale_floor):
     rng = np.random.default_rng(8)
     rows, firsts, expected = [], [], {}
     start = pd.Timestamp("2024-01-01")
@@ -447,16 +448,17 @@ def test_spark_series_features_match_numpy(spark):
                          "store": None if t < 2 else f"st{i % 2}"})
         firsts.append({"uid": sid, "_first_window": first})
         hist = np.nan_to_num(y[: max(n_days - 7, 0)])[-30:]
-        expected[sid] = series_features(hist, season_length=7)
+        expected[sid] = series_features(hist, season_length=7, scale_floor=scale_floor)
     # A series whose history starts at its first window: no history, sigma 0.
     rows.append({"uid": "late", "ds": start + pd.Timedelta(days=50), "y": 3.0, "store": "st9"})
     firsts.append({"uid": "late", "_first_window": start + pd.Timedelta(days=50)})
-    expected["late"] = series_features(np.array([]), season_length=7)
+    expected["late"] = series_features(np.array([]), season_length=7, scale_floor=scale_floor)
     train = spark.createDataFrame(pd.DataFrame(rows), "uid string, ds timestamp, y double, store string")
     windows = spark.createDataFrame(pd.DataFrame(firsts), "uid string, _first_window timestamp")
-    got = cs.series_features(train, windows, "uid", "ds", "y", 7, 30, ["store"]).toPandas().set_index("uid")
+    got = cs.series_features(train, windows, "uid", "ds", "y", 7, 30, ["store"],
+                             scale_floor=scale_floor).toPandas().set_index("uid")
     assert set(got.index) == set(expected)
     for sid, e in expected.items():
-        for k in ("sigma", "volume", "cv", "adi", "cv2"):
+        for k in ("sigma", "level", "volume", "cv", "adi", "cv2"):
             assert got.loc[sid, k] == pytest.approx(e[k], rel=1e-12, abs=1e-12), (sid, k)
     assert got.loc["s0", "store"] == "st0" and got.loc["late", "store"] == "st9"
