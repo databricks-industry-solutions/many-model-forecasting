@@ -487,3 +487,83 @@ windows, with `reuse=true`.
   pooled per ABC × XYZ or Syntetos-Boylan class with `min_scores_per_group: 1`, it changes a few series of 40 of the
   notebook's variants, raising coverage by 0.1 to 0.2 points and lowering MSIS by up to 0.8%. The golden tests put the
   notebook's form back to check the rest of the fit against the notebook.
+
+## Scale floor: a smooth floor on each series' scale
+
+Each series' scores are divided by its scale σ, the seasonal-naive MAE of its history. A series whose history is
+nearly constant has a tiny σ next to its backtest errors, so huge scores; a few of them (3% of a pool, beyond the 2.5%
+tail at 95%) set the pool's conformal tail, and widen every other series' intervals (`test_numerical_edge_cases.py`:
+about 1,500 times). A threshold on σ would be discontinuous; `coverage.scale_floor` (ε) floors it smoothly:
+σ = √(MAE² + (ε × level)²), where the level is the series' mean |y| over the same history. It changes σ by 0.5% where
+the MAE is 10 times ε × level, and bounds a near-zero σ at ε × level. It also replaces the rule for an exactly zero MAE
+(σ was the level), so σ is continuous; an all-zero history still takes the median scale.
+
+`pi_calibration_coverage.py` calibrates the default with ε = 0.01, 0.03 and 0.05 (`floor_0p01`, `floor_0p03`,
+`floor_0p05`) on the pooling study's tables, and scores them on the same held-out horizon with the paired bootstrap
+against the default. Run 1046706684486682, seed 7, 3 and 6 windows, with `reuse=true` (EPF prices at 6 windows reran as
+626848860522046: the dataset's server returned HTTP 500).
+
+**MAE / level of the series (quantiles) and share of series whose scale each ε changes by 5% or more**
+
+| Dataset | Windows | 1% | 5% | median | ε 0.01 | ε 0.03 | ε 0.05 |
+|---|---|---|---|---|---|---|---|
+| M5 | 3 | 0.48 | 0.695 | 1.37 | 0% | 0% | 0% |
+| M5 | 6 | 0.509 | 0.701 | 1.37 | 0% | 0% | 0% |
+| Car Parts | 3 | 0.667 | 0.977 | 2 | 0% | 0% | 0% |
+| Hospital | 3 | 0.0376 | 0.0702 | 0.26 | 0% | 9% | 22% |
+| Hospital | 6 | 0.0433 | 0.0646 | 0.229 | 0% | 11% | 28% |
+| Web Traffic | 3 | 0.1 | 0.154 | 0.527 | 0% | 0% | 5% |
+| Web Traffic | 6 | 0.0975 | 0.146 | 0.509 | 0% | 1% | 5% |
+| London smart meters | 3 | 0.0733 | 0.109 | 0.245 | 0% | 2% | 14% |
+| London smart meters | 6 | 0.0674 | 0.108 | 0.243 | 0% | 2% | 15% |
+| Electricity | 3 | 0.0294 | 0.0624 | 0.103 | 1% | 36% | 81% |
+| Electricity | 6 | 0.0296 | 0.0394 | 0.0766 | 1% | 59% | 86% |
+| Online Retail | 3 | 0.888 | 1.06 | 1.54 | 0% | 0% | 0% |
+| Online Retail | 6 | 0.908 | 1.06 | 1.57 | 0% | 0% | 0% |
+| TourismLarge | 3 | 0.169 | 0.248 | 0.842 | 0% | 0% | 0% |
+| TourismLarge | 6 | 0.173 | 0.251 | 0.851 | 0% | 0% | 0% |
+| M4 monthly | 3 | 0.00451 | 0.00884 | 0.0599 | 30% | 62% | 78% |
+| M4 monthly | 6 | 0.00571 | 0.01 | 0.0691 | 26% | 58% | 73% |
+| Traffic | 3 | 0.123 | 0.159 | 0.277 | 0% | 0% | 3% |
+| Traffic | 6 | 0.122 | 0.157 | 0.278 | 0% | 0% | 3% |
+| EPF prices | 3 | 0.0916 | 0.111 | 0.232 | 0% | 1% | 19% |
+| EPF prices | 6 | 0.093 | 0.112 | 0.225 | 0% | 1% | 18% |
+
+**Coverage 80 / 95 (mean over the 3 models) and WIS relative to the default (mean over models)**
+
+| Dataset | Windows | default | ε 0.01 | ε 0.03 | ε 0.05 |
+|---|---|---|---|---|---|
+| M5 | 3 | 0.795 / 0.950 | 0.795 / 0.949 (+0.00%) | 0.795 / 0.950 (+0.00%) | 0.795 / 0.949 (+0.00%) |
+| M5 | 6 | 0.791 / 0.947 | 0.791 / 0.947 (+0.00%) | 0.791 / 0.947 (+0.00%) | 0.791 / 0.947 (+0.01%) |
+| Car Parts | 3 | 0.843 / 0.960 | 0.843 / 0.960 (+0.07%) | 0.843 / 0.960 (+0.06%) | 0.843 / 0.960 (+0.05%) |
+| Hospital | 3 | 0.799 / 0.948 | 0.799 / 0.948 (-0.02%) | 0.799 / 0.948 (-0.10%) | 0.800 / 0.947 (-0.15%) |
+| Hospital | 6 | 0.826 / 0.959 | 0.826 / 0.959 (-0.02%) | 0.826 / 0.959 (-0.08%) | 0.826 / 0.959 (-0.11%) |
+| Web Traffic | 3 | 0.809 / 0.939 | 0.809 / 0.939 (+0.00%) | 0.808 / 0.939 (+0.02%) | 0.809 / 0.939 (+0.03%) |
+| Web Traffic | 6 | 0.827 / 0.949 | 0.827 / 0.949 (+0.00%) | 0.827 / 0.949 (+0.01%) | 0.827 / 0.950 (+0.03%) |
+| London smart meters | 3 | 0.847 / 0.963 | 0.847 / 0.963 (-0.01%) | 0.847 / 0.963 (+0.00%) | 0.847 / 0.963 (+0.01%) |
+| London smart meters | 6 | 0.822 / 0.956 | 0.821 / 0.955 (+0.00%) | 0.821 / 0.956 (-0.00%) | 0.821 / 0.956 (-0.01%) |
+| Electricity | 3 | 0.711 / 0.857 | 0.711 / 0.857 (+0.01%) | 0.711 / 0.857 (+0.02%) | 0.711 / 0.856 (+0.03%) |
+| Electricity | 6 | 0.848 / 0.968 | 0.848 / 0.967 (-0.05%) | 0.848 / 0.967 (-0.29%) | 0.849 / 0.966 (-0.59%) |
+| Online Retail | 3 | 0.838 / 0.953 | 0.838 / 0.953 (+0.01%) | 0.838 / 0.953 (+0.01%) | 0.838 / 0.953 (+0.01%) |
+| Online Retail | 6 | 0.830 / 0.948 | 0.830 / 0.948 (-0.00%) | 0.830 / 0.948 (+0.00%) | 0.830 / 0.948 (+0.00%) |
+| TourismLarge | 3 | 0.796 / 0.944 | 0.796 / 0.944 (+0.00%) | 0.796 / 0.944 (+0.00%) | 0.796 / 0.944 (+0.01%) |
+| TourismLarge | 6 | 0.786 / 0.943 | 0.786 / 0.943 (+0.00%) | 0.785 / 0.943 (+0.00%) | 0.785 / 0.943 (+0.00%) |
+| M4 monthly | 3 | 0.771 / 0.936 | 0.770 / 0.936 (-0.96%) | 0.774 / 0.938 (-1.45%) | 0.779 / 0.938 (-0.90%) |
+| M4 monthly | 6 | 0.774 / 0.939 | 0.772 / 0.937 (-0.65%) | 0.776 / 0.939 (-1.07%) | 0.780 / 0.939 (-0.65%) |
+| Traffic | 3 | 0.787 / 0.911 | 0.788 / 0.911 (+0.06%) | 0.788 / 0.911 (+0.06%) | 0.788 / 0.911 (+0.04%) |
+| Traffic | 6 | 0.824 / 0.933 | 0.824 / 0.933 (+0.08%) | 0.824 / 0.933 (+0.09%) | 0.824 / 0.933 (+0.08%) |
+| EPF prices | 3 | 0.809 / 0.921 | 0.809 / 0.921 (+0.01%) | 0.809 / 0.921 (+0.05%) | 0.810 / 0.920 (+0.20%) |
+| EPF prices | 6 | 0.826 / 0.952 | 0.826 / 0.952 (+0.00%) | 0.826 / 0.952 (+0.06%) | 0.825 / 0.951 (+0.15%) |
+
+- **The floor touches few series outside two datasets.** On M5, Car Parts, Online Retail and Tourism the MAE is at
+  least 0.17 × the level for 99% of series, so no ε up to 0.05 changes them. M4 monthly and Electricity have many
+  series whose MAE is a few percent of their level: ε = 0.03 changes σ by 5% or more for 36–62% of them.
+- **It costs nothing measurable, and helps where it applies.** Mean coverage moves by 0.1 point at most. WIS is lower
+  on average for every ε (−0.07%, −0.13%, −0.08%), and lowest on M4 monthly (−1 to −1.5%; WindowAverage −2.9% at ε =
+  0.03). Paired over series, over 63 dataset × model pairs: ε = 0.01 is worse beyond the noise for 3 and better for 9;
+  ε = 0.03 worse for 14 (by 0.23% at most: Traffic, EPF, Hospital, Web Traffic) and better for 11; ε = 0.05 worse for
+  15 (up to 0.42%) and better for 9.
+- **On the edge case**, two series of 60 with σ = 1e-4 next to 3: the other series' 95% intervals widen ×1.53 with
+  ε = 0.01 and ×1.11 with ε = 0.03, where one such series alone gives ×1.09.
+- **Decision**: `coverage.scale_floor` defaults to **0.03**, the smallest value that removes the blow-up; it costs at
+  most 0.23% of WIS on smooth datasets and lowers it where series have small scales. 0 restores the former scale.
