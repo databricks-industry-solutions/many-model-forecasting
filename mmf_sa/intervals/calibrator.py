@@ -149,14 +149,15 @@ class IntervalCalibrator:
         if missing:
             raise ConfigurationError(f"settings.coverage.group_col: column(s) {missing} "
                                      "not found in train_data")
-        min_target = train.agg(min(col(target))).collect()[0][0]
+        # Over finite values: a single -inf would otherwise turn clip_lower "auto" off.
+        min_target = train.filter(calibration_spark._finite(col(target))).agg(min(col(target))).collect()[0][0]
         train = self.feature_train(train, extra_cols)
         windows = first_window.withColumnRenamed("backtest_window_start_date", "_first_window")
         feats = materializer.cache(calibration_spark.series_features(
             train, windows, gid, date_col, target, SEASON_LENGTH[freq],
             FEATURE_PERIODS[freq], extra_cols))
         cached = feats
-        good = col("sigma").isNotNull() & ~isnan(col("sigma")) & (col("sigma") > 0)
+        good = col("sigma").isNotNull() & ~isnan(col("sigma")) & (col("sigma") > 0) & (col("sigma") < float("inf"))
         n_bad = feats.filter(~good).count()
         if n_bad:
             median = feats.filter(good).agg(expr("percentile(sigma, 0.5)")).collect()[0][0]
@@ -197,7 +198,7 @@ class IntervalCalibrator:
                                                      FEATURE_PERIODS[freq])
         scales = own.unionByName(computed.select(gid, col("sigma").alias(FALLBACK_SIGMA_COLUMN)))
         s = col(FALLBACK_SIGMA_COLUMN)
-        return scales.filter(s.isNotNull() & ~isnan(s) & (s > 0))
+        return scales.filter(s.isNotNull() & ~isnan(s) & (s > 0) & (s < float("inf")))
 
     def run(self) -> Dict[str, Any]:
         """

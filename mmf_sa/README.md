@@ -442,10 +442,10 @@ scoring            corrections applied to the forecasts of scoring_output (their
 
 #### Scale
 
-Every score is divided by a per-series scale sigma_i, the in-sample mean absolute error of the seasonal-naive
-forecast (season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data) over the history before the series' first
-backtest window. Series with a zero scale (e.g. all zeros) use the median scale of the others. Scores of different
-series are then comparable, and can be pooled.
+Every score is divided by a per-series scale sigma_i, the in-sample mean absolute error of the seasonal-naive forecast
+(season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data) over the history before the series' first backtest
+window, with missing or non-finite target values counted as 0. Series whose scale is zero (e.g. all zeros) or not
+finite use the median scale of the others. Scores of different series are then comparable, and can be pooled.
 
 A forecast series without calibration rows (dropped from the calibration for incomplete or non-finite backtest windows,
 or absent from the backtest) gets the model's median correction per level and step, which is in units of sigma, times

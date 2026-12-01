@@ -205,6 +205,22 @@ def _set(series, index, value):
     return edit
 
 
+@pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+def test_calibration_features_keep_finite_scales_and_minimum(spark, bad):
+    """calibration_features on training data with a non-finite target: every scale is finite and positive, and the
+    minimum target (which resolves clip_lower "auto") is over the finite values, so a -inf does not turn the
+    clipping at 0 off."""
+    from .test_calibrate_intervals import _features_calibrator, _first_windows, _train
+    train = _train(n_series=3)
+    cal = _features_calibrator(spark, spark.createDataFrame(train).withColumn(
+        "y", F.when((F.col("unique_id") == "s0") & (F.col("ds") == F.lit(pd.Timestamp("2024-01-11"))), F.lit(bad))
+        .otherwise(F.col("y"))))
+    feats, min_target = cal.calibration_features(_first_windows(spark, ["s0", "s1", "s2"]), cal.materializer())
+    sigma = feats.toPandas()["sigma"].to_numpy(dtype=float)
+    assert np.isfinite(sigma).all() and (sigma > 0).all()
+    assert min_target == pytest.approx(float(train["y"].min()))
+
+
 def test_a_constant_history_has_a_zero_scale(spark):
     """An exactly constant history: seasonal-naive MAE 0, so sigma is the mean |y| (5), as calibration_features
     expects before its median fallback."""
@@ -221,8 +237,6 @@ def test_a_nan_in_the_history_counts_as_missing(spark):
     assert list(classes.loc["s1":, "abc_xyz"]) == list(clean.loc["s1":, "abc_xyz"])
 
 
-@pytest.mark.xfail(strict=True, reason="an inf target makes the series' scale inf, which passes the positivity "
-                                       "guard, and sends every other series to class C")
 def test_an_inf_in_the_history_does_not_spread(spark):
     """An inf target: the series' scale is not usable (not finite), and the other series keep their classes."""
     _, clean = _features(spark)
