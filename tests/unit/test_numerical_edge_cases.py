@@ -212,8 +212,6 @@ def test_a_constant_history_has_a_zero_scale(spark):
     assert feats.loc["s0", "sigma"] == pytest.approx(5.0)
 
 
-@pytest.mark.xfail(strict=True, reason="a NaN target (not NULL) poisons the series' features and moves the "
-                                       "other series' classes")
 def test_a_nan_in_the_history_counts_as_missing(spark):
     """A NaN target is missing, as a NULL is (counted as 0): the series keeps finite features, and the other series
     keep their classes."""

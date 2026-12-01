@@ -191,7 +191,7 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
                     season_length: int, periods: int, extra_cols=()) -> DataFrame:
     """
     Per-series scale and classification features in Spark SQL, as calibration_reference.series_features over the last
-    `periods` points before each series' first backtest window (missing target values count as 0).
+    `periods` points before each series' first backtest window (missing target values, NULL or NaN, count as 0).
     Parameters:
         train (DataFrame): series_col (string), date_col (timestamp), target (double) and extra_cols.
         first_window (DataFrame): series_col and _first_window (timestamp).
@@ -203,7 +203,10 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
     ids = base.select(series_col).distinct()
     recent = Window.partitionBy(series_col).orderBy(F.col(date_col).desc())
     in_order = Window.partitionBy(series_col).orderBy(date_col)
-    y = F.coalesce(F.col(target), F.lit(0.0))
+    # A NaN target is missing, as a NULL is: it would make the series' scale, volume and CV NaN, and move the
+    # classes of the other series (their ABC shares and XYZ terciles).
+    y = F.when(F.isnan(F.col(target)), F.lit(None)).otherwise(F.col(target))
+    y = F.coalesce(y, F.lit(0.0))
     hist = (base.filter(F.col(date_col) < F.col("_first_window"))
             .withColumn("_y", y)
             .withColumn("_rn", F.row_number().over(recent))
