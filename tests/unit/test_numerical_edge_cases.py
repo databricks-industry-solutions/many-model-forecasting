@@ -241,7 +241,6 @@ def _corr(method="conformal", score="signed_normalized"):
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
-@pytest.mark.xfail(strict=True, reason="a non-finite forecast gives non-finite bounds, written as such")
 def test_a_non_finite_forecast_gets_null_intervals(bad):
     """A forecast with a non-finite step (a failed model) gets NULL intervals, as a missing forecast does, not NaN or
     inf bounds."""

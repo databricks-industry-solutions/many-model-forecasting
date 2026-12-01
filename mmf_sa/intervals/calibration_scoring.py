@@ -116,12 +116,14 @@ def _add_intervals(forecasts: pd.DataFrame, corrections, series_col: str, target
     maps, bounds = [], {(side, lv): [] for lv in levels for side in ("lo", "hi")}
     stats = {"fallback": 0, "null": 0}
     for i, (sid, yhat, native) in enumerate(zip(forecasts[series_col], forecasts[target], natives)):
-        if yhat is None:
+        yhat = None if yhat is None else np.asarray(yhat, dtype=float)
+        if yhat is None or not np.isfinite(yhat).all():
+            # A missing forecast, or one with a non-finite step (a failed model): no intervals, not NaN bounds.
+            stats["null"] += yhat is not None
             maps.append(None)
             for key in bounds:
                 bounds[key].append(None)
             continue
-        yhat = np.asarray(yhat, dtype=float)
         qmap, used_fallback, missing, median = {}, False, False, None
         level_bounds = {}
         for lv in levels:
