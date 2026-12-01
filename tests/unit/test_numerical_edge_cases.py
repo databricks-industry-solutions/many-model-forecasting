@@ -127,12 +127,26 @@ def test_a_few_series_with_a_tiny_scale_barely_move_the_cqr_corrections(backtest
     assert got["q_hi"] < 1.2 * ref["q_hi"] and got["q_lo"] < 1.2 * ref["q_lo"] + 0.1
 
 
-@pytest.mark.xfail(strict=True, reason="a scale far below the pool's is trusted: its scores set the pooled tail")
-def test_a_few_series_with_a_tiny_scale_do_not_widen_the_others_conformal_intervals(backtest):
-    """Conformal: today the other series' 95% intervals widen about 1,500 times. They should stay within 2 times of
-    the intervals without the two series."""
+def test_a_few_series_with_a_tiny_scale_widen_the_others_conformal_intervals_without_the_floor(backtest):
+    """Conformal, with the raw scale (coverage.scale_floor 0): the other series' 95% intervals widen about 1,500
+    times, which is why the scale is floored."""
     ref, got = _few_tiny_scales(backtest, "conformal")
-    assert got["q_hi"] < 2 * ref["q_hi"] and got["q_lo"] < 2 * ref["q_lo"]
+    # The tiny series' scores are huge in both directions; here it is the lower tail that they reach.
+    assert got["q_lo"] + got["q_hi"] > 100 * (ref["q_lo"] + ref["q_hi"])
+
+
+def test_the_default_scale_floor_keeps_the_others_conformal_intervals(backtest):
+    """With the default floor, sigma = sqrt(MAE^2 + (0.03 level)^2): the two series' scales are about 0.6 instead of
+    1e-4, and the other series' 95% intervals widen by less than 20% (x1.11), close to one such series alone."""
+    y, yhat, sigma, _ = backtest
+    eps = resolve_prediction_intervals_conf({}).coverage.scale_floor
+    level = np.abs(y).reshape(N, -1).mean(axis=1)  # stands for each series' mean |y| over its history
+    raw = sigma.copy()
+    raw[:2] = 1e-4
+    floored = lambda s: np.sqrt(s ** 2 + (eps * level) ** 2)
+    ref = calibrate_model(y, yhat, floored(sigma), _pi(method="conformal"))[95]
+    got = calibrate_model(y, yhat, floored(raw), _pi(method="conformal"))[95]
+    assert _width(got, floored(raw))[2:].mean() < 1.2 * _width(ref, floored(sigma))[2:].mean()
 
 
 # --- The Spark path -----------------------------------------------------------------------------------------------
@@ -297,7 +311,7 @@ def test_scale_floor_leaves_ordinary_scales_almost_unchanged():
 
 
 def test_scale_floor_setting():
-    assert resolve_prediction_intervals_conf({}).coverage.scale_floor == 0.0
+    assert resolve_prediction_intervals_conf({}).coverage.scale_floor == 0.03
     assert resolve_prediction_intervals_conf({"coverage": {"scale_floor": 0.03}}).coverage.scale_floor == 0.03
     with pytest.raises(Exception, match="scale_floor must be a number >= 0"):
         resolve_prediction_intervals_conf({"coverage": {"scale_floor": -0.1}})

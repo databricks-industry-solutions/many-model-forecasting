@@ -245,7 +245,8 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
         rows, _ = calibrator.scoring_intervals("M", run, cal, features, calibrator.materializer())
         out = rows.toPandas().set_index("unique_id")
         assert len(out) == 7
-        new_sigma = series_features(train["y"].to_numpy()[-365:], season_length=7)["sigma"]
+        new_sigma = series_features(train["y"].to_numpy()[-365:], season_length=7,
+                                    scale_floor=pi.coverage.scale_floor)["sigma"]
         assert new_sigma > 50  # about 100 times the scale of the calibrated series
         for sid, sigma in [("s0", 1.0), ("big", 100.0), ("new", new_sigma), ("nohist", 1.0)]:
             np.testing.assert_allclose(out.loc[sid, "y_lo_80"], [10.0 - sigma] * 3, rtol=1e-12, err_msg=sid)

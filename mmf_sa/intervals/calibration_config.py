@@ -36,8 +36,10 @@ DEFAULT_PREDICTION_INTERVALS: Dict[str, Any] = {
         "shrinkage_kappa": 10,
         "pool_horizon": "auto",
         # epsilon of each series' scale sigma = sqrt(MAE^2 + (epsilon level)^2), the seasonal-naive MAE smoothly floored
-        # at epsilon times the series' mean |y|; 0 keeps the MAE (the level when the MAE is 0).
-        "scale_floor": 0.0,
+        # at epsilon times the series' mean |y|, so that a near-constant history cannot give a near-zero scale whose
+        # scores set a pool's tail (tests/validation/POOLING_VALIDATION.md, "Scale floor"). 0 keeps the MAE alone (the
+        # level when the MAE is 0).
+        "scale_floor": 0.03,
     },
     "score": "signed_normalized",
     "clip_lower": "auto",
