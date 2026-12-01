@@ -41,7 +41,7 @@ def series_bounds(yhat: np.ndarray, native: dict, corr: dict, level: float, clip
         corr (dict): q_lo, q_hi (H,), sigma, method and score of the series from calibration_output.
         level (float): Central level in percent.
         clip_lower (float): Lower bound, or None.
-    Returns: (lo, hi) arrays (H,), or None when the method needs a native band that is missing.
+    Returns: (lo, hi) arrays (H,), or None when the method needs a native band that is missing or not finite.
     """
     h = len(yhat)
     q_lo, q_hi = corr["q_lo"][:h], corr["q_hi"][:h]
@@ -56,6 +56,8 @@ def series_bounds(yhat: np.ndarray, native: dict, corr: dict, level: float, clip
         if k_lo not in native or k_hi not in native:
             return None
         lo, hi = np.asarray(native[k_lo], dtype=float), np.asarray(native[k_hi], dtype=float)
+        if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+            return None  # no finite band to correct: no bounds, as for a missing band
         if clip_lower is not None:
             lo = np.maximum(lo, clip_lower)
         if corr["method"] == "cqr":

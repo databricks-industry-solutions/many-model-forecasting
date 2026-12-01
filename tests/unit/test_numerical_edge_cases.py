@@ -255,7 +255,6 @@ def test_a_non_finite_forecast_gets_null_intervals(bad):
     assert stats["null"] == 1
 
 
-@pytest.mark.xfail(strict=True, reason="a non-finite native bound gives a non-finite calibrated bound")
 def test_a_non_finite_native_bound_gets_null_bounds():
     """CQR on a native band with an inf step: no finite band to correct, so no bounds (series_bounds returns None,
     the scoring writes NULL), not an inf bound."""
