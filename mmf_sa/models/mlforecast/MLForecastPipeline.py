@@ -214,8 +214,11 @@ _TUNING_LOSSES = {
 }
 
 
-def _resolve_tuning_loss(name: str) -> Callable[..., float]:
+def _resolve_tuning_loss(name: str, setting: str) -> Callable[..., float]:
     """Return an ``AutoMLForecast.fit(loss=...)`` callable for a loss name.
+
+    ``setting`` is the config key the name came from (``loss`` or ``metric``),
+    so an unsupported name is reported under the key the user set.
 
     The callable scores one cross-validation window: the metric per series,
     averaged over the series, like mlforecast's default SMAPE loss and MMF's
@@ -224,7 +227,8 @@ def _resolve_tuning_loss(name: str) -> Callable[..., float]:
     key = str(name).strip().lower()
     if key not in _TUNING_LOSSES:
         raise UnsupportedMetricError(
-            f"Tuning loss '{name}' not supported! Supported: {sorted(_TUNING_LOSSES)}."
+            f"{setting} '{name}' not supported for MLForecastAutoLGBM tuning! "
+            f"Supported: {sorted(_TUNING_LOSSES)}."
         )
     metric_fn = _TUNING_LOSSES[key]
 
@@ -645,10 +649,9 @@ class MLForecastAutoLGBM(MLForecastBase):
     def __init__(self, params):
         super().__init__(params)
 
-        self.tuning_loss = str(
-            self.params.get("loss") or self.params.get("metric") or "smape"
-        ).strip().lower()
-        self._tuning_loss_fn = _resolve_tuning_loss(self.tuning_loss)
+        setting = "loss" if self.params.get("loss") else "metric"
+        self.tuning_loss = str(self.params.get(setting) or "smape").strip().lower()
+        self._tuning_loss_fn = _resolve_tuning_loss(self.tuning_loss, setting)
 
         # Suppress Optuna's per-trial INFO chatter; keep WARN+.
         try:

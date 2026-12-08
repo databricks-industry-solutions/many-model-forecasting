@@ -2,7 +2,7 @@
 
 Tests cover:
 - the tuning loss defaults to the run's metric, and the model's `loss` key overrides it
-- an unsupported loss raises UnsupportedMetricError when the model is built
+- an unsupported loss or metric raises UnsupportedMetricError naming the key the user set
 - the loss averages the per-series metric over the series of a cross-validation window
 - fit() scores the Optuna trials with the configured loss
 """
@@ -63,9 +63,15 @@ def test_loss_key_overrides_run_metric():
     assert MLForecastAutoLGBM(_params(metric="smape", loss="mae")).tuning_loss == "mae"
 
 
-def test_unsupported_loss_raises():
-    with pytest.raises(UnsupportedMetricError, match="wape"):
-        MLForecastAutoLGBM(_params(loss="wape"))
+def test_unsupported_loss_raises_naming_loss():
+    with pytest.raises(UnsupportedMetricError, match="^loss 'wape'"):
+        MLForecastAutoLGBM(_params(metric="mae", loss="wape"))
+
+
+def test_unsupported_metric_raises_naming_metric():
+    # No loss set, so the name came from the run's metric.
+    with pytest.raises(UnsupportedMetricError, match="^metric 'wape'"):
+        MLForecastAutoLGBM(_params(metric="wape"))
 
 
 @pytest.mark.parametrize("name, expected", [
@@ -74,7 +80,7 @@ def test_unsupported_loss_raises():
     ("rmse", (np.sqrt(2.5) + np.sqrt(8.0)) / 2),
 ])
 def test_loss_averages_per_series_metric(name, expected):
-    assert _resolve_tuning_loss(name)(_window(), train_df=None) == pytest.approx(expected)
+    assert _resolve_tuning_loss(name, "loss")(_window(), train_df=None) == pytest.approx(expected)
 
 
 def test_fit_scores_trials_with_configured_loss(monkeypatch):
