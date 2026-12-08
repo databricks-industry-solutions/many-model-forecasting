@@ -172,9 +172,14 @@ class ForecastingRegressor(BaseEstimator, RegressorMixin):
     native_quantile_range: Optional[Tuple[float, float]] = None
     # Hyperparameter holding the number of sample paths, for models whose quantiles come from samples.
     samples_hparam: Optional[str] = None
+    # Global models whose fit(df, record_curves=True, val_df=...) records their loss curves in training_curves.
+    training_curves_supported: bool = False
 
     def __init__(self, params):
         self.params = params
+        # Loss after each training step of the last fit with record_curves=True: {"train_loss": [(step, loss)], and
+        # "val_loss" when fit got a val_df}. MMF logs them to MLflow (log_training_curves).
+        self.training_curves: Dict[str, List[Tuple[int, float]]] = {}
         self.freq = params["freq"].upper()[0]
         self.one_ts_offset = (
             pd.offsets.MonthEnd(1) if self.freq == "M" else

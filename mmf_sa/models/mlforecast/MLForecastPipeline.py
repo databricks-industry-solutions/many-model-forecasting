@@ -18,6 +18,7 @@ is documented in the implementation plan and gated by future YAML flags.
 """
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from collections.abc import Mapping
@@ -524,6 +525,32 @@ class MLForecastBase(ForecastingRegressor):
         return flat
 
 
+# -- Loss curves --------------------------------------------------------------
+
+
+class _LossCurveRecorder:
+    """LightGBM callback recording the training loss, and the loss on the eval_set named VALIDATION, after each
+    boosting round.
+
+    Both use LightGBM's first metric (by default the one of the objective, l2 for regression) on the target after
+    MLForecast's target_transforms. LightGBM keeps the scores of its training data, so the training loss costs no
+    extra prediction.
+    """
+
+    VALIDATION = "validation"
+
+    def __init__(self):
+        self.curves: Dict[str, List[Tuple[int, float]]] = {}
+
+    def __call__(self, env):
+        recorded = set()
+        for data_name, _metric, value, _ in env.model.eval_train() + list(env.evaluation_result_list or []):
+            if data_name not in recorded:  # the first metric of each dataset
+                recorded.add(data_name)
+                curve = "val_loss" if data_name == self.VALIDATION else "train_loss"
+                self.curves.setdefault(curve, []).append((env.iteration + 1, float(value)))
+
+
 # -- Concrete fixed-hyperparam model -----------------------------------------
 
 
@@ -531,6 +558,8 @@ class MLForecastLGBM(MLForecastBase):
     """LightGBM forecaster with fixed hyperparameters and a fixed feature
     pipeline. Driven entirely by the YAML keys ``model_params``, ``features``,
     and ``fit_params`` under the model entry."""
+
+    training_curves_supported = True
 
     def __init__(self, params):
         super().__init__(params)
@@ -588,9 +617,33 @@ class MLForecastLGBM(MLForecastBase):
             kwargs["dropna"] = bool(fit_params["dropna"])
         return kwargs
 
-    def fit(self, x, y=None):
+    def _validation_set(self, pdf: pd.DataFrame, val_pdf: pd.DataFrame) -> Tuple[pd.DataFrame, pd.Series]:
+        """Features and target of the rows of val_pdf, built from pdf and val_pdf the way MLForecast builds the
+        training rows: the lags are actual values, not forecasts.
+
+        Uses a copy of the unfitted MLForecast, because preprocess keeps the series it gets. With
+        local_standard_scaler, these rows are scaled with the statistics of pdf and val_pdf together.
+        """
+        mlf = copy.deepcopy(self.model)
+        rows = mlf.preprocess(pd.concat([pdf, val_pdf]), **self._fit_kwargs)
+        rows = rows[rows["ds"] > pdf["ds"].max()]
+        return rows[mlf.ts.features_order_], rows["y"]
+
+    def fit(self, x, y=None, record_curves: bool = False, val_df: pd.DataFrame = None):
+        """Trains on x. With record_curves, records the loss after each boosting round in training_curves; with
+        val_df too (the data after x, which the model does not train on), also the loss on val_df."""
         pdf = self.prepare_data(x)
-        self.model.fit(df=pdf, **self._fit_kwargs)
+        fit_kwargs = dict(self._fit_kwargs)
+        recorder = _LossCurveRecorder() if record_curves else None
+        if recorder:
+            lgb_fit_kwargs = {"callbacks": [recorder]}
+            if val_df is not None and not val_df.empty:
+                x_val, y_val = self._validation_set(pdf, self.prepare_data(val_df))
+                if len(x_val):
+                    lgb_fit_kwargs.update(eval_set=[(x_val, y_val)], eval_names=[_LossCurveRecorder.VALIDATION])
+            fit_kwargs["models_fit_kwargs"] = {"lgb": lgb_fit_kwargs}
+        self.model.fit(df=pdf, **fit_kwargs)
+        self.training_curves = recorder.curves if recorder else {}
 
 
 # -- Concrete HPO model -------------------------------------------------------
