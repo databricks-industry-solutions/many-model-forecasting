@@ -8,6 +8,7 @@ Tests cover:
 - MLForecastLGBM and the plain NeuralForecast models record a training curve, and a validation curve when given
   validation data, without changing the trained model
 - NeuralForecast only validates when every series has all the validation dates
+- The curves stay finite with a series of zeros only (intermittent data)
 - The models with hyperparameter tuning do not record curves yet
 """
 import contextlib
@@ -187,9 +188,14 @@ def test_lgbm_records_train_and_validation_loss_without_changing_the_model():
     np.testing.assert_array_equal(_forecast(plain, train), _forecast(with_curves, train))
 
 
-def test_lgbm_records_only_the_train_loss_without_validation_data():
+@pytest.mark.parametrize("empty_validation", [False, True])
+def test_lgbm_records_only_the_train_loss_without_validation_data(empty_validation):
     model = _model("MLForecastLGBM", model_params={"n_estimators": 5})
-    model.fit(_series(), record_curves=True)
+    if empty_validation:
+        train, val = _split(_series())
+        model.fit(train, record_curves=True, val_df=val.iloc[:0])
+    else:
+        model.fit(_series(), record_curves=True)
 
     assert set(model.training_curves) == {"train_loss"}
     assert _steps(model.training_curves["train_loss"]) == [1, 2, 3, 4, 5]
@@ -227,6 +233,23 @@ def test_neuralforecast_skips_validation_unless_every_series_has_all_validation_
     assert set(model.training_curves) == {"train_loss"}
     assert "no validation loss curve" in caplog.text
     np.testing.assert_array_equal(_forecast(plain, train), _forecast(model, train))
+
+
+@pytest.mark.parametrize("name,conf", [
+    ("MLForecastLGBM", {"model_params": {"n_estimators": 20}}), ("NeuralForecastNHITS", NF_CONF)])
+def test_curves_stay_finite_with_a_series_of_zeros_only(name, conf):
+    df = _series()
+    df.loc[df["unique_id"] == "s0", "y"] = 0.0
+    train, val = _split(df)
+    plain = _model(name, **conf)
+    plain.fit(train)
+    with_curves = _model(name, **conf)
+    with_curves.fit(train, record_curves=True, val_df=val)
+
+    curves = with_curves.training_curves
+    assert set(curves) == {"train_loss", "val_loss"}
+    assert all(np.isfinite(loss) for curve in curves.values() for _, loss in curve)
+    np.testing.assert_array_equal(_forecast(plain, train), _forecast(with_curves, train))
 
 
 @pytest.mark.parametrize("name", [
