@@ -20,6 +20,7 @@ from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_con
 from mmf_sa.intervals.calibration_scoring import (
     CORRECTION_FIELDS, apply_joined_corrections, correction_column, series_bounds,
 )
+from mmf_sa.intervals.conformal import finalize_bounds, fold_scales, interval_metrics, residual_bounds
 
 from .calibration_reference import calibrate_model, series_features
 
@@ -143,10 +144,93 @@ def test_the_default_scale_floor_keeps_the_others_conformal_intervals(backtest):
     level = np.abs(y).reshape(N, -1).mean(axis=1)  # stands for each series' mean |y| over its history
     raw = sigma.copy()
     raw[:2] = 1e-4
-    floored = lambda s: np.sqrt(s ** 2 + (eps * level) ** 2)
+
+    def floored(s):
+        return np.sqrt(s ** 2 + (eps * level) ** 2)
+
     ref = calibrate_model(y, yhat, floored(sigma), _pi(method="conformal"))[95]
     got = calibrate_model(y, yhat, floored(raw), _pi(method="conformal"))[95]
     assert _width(got, floored(raw))[2:].mean() < 1.2 * _width(ref, floored(sigma))[2:].mean()
+
+
+def test_fold_scales_leave_the_held_out_window_out():
+    """Fold j's scale is max(sigma, the mean |y - yhat| of the other windows): a huge error in window 0 raises the
+    scale of every fold that contains it, never of fold 0, which holds it out."""
+    y = np.zeros((1, 3, 2))
+    yhat = np.array([[[100.0, 100.0], [1.0, 1.0], [3.0, 3.0]]])  # |errors| 100, 1 and 3
+    np.testing.assert_allclose(fold_scales(np.array([0.5]), y, yhat, floor=True), [[2.0, 51.5, 50.5, 104 / 3]])
+    np.testing.assert_allclose(fold_scales(np.array([5.0]), y, yhat, floor=True), [[5.0, 51.5, 50.5, 104 / 3]])
+    np.testing.assert_allclose(fold_scales(np.array([0.5]), y, yhat, floor=False), [[0.5] * 4])
+
+
+def test_leave_one_window_out_metrics_use_the_folds_scale(backtest):
+    """With the backtest floor, window 2 is scored by the fit on windows 0, 1 and 3, at the scale of those windows
+    only; the metrics divide by the history scale."""
+    y, yhat, sigma, _ = backtest
+    y4 = np.concatenate([y, y[:, :1] * 1.5], axis=1)  # a 4th window with larger errors
+    yhat4 = np.concatenate([yhat, yhat[:, :1]], axis=1)
+    pi = _pi(method="conformal", coverage={"backtest_scale_floor": True})
+    res = calibrate_model(y4, yhat4, sigma, pi)[80]
+    rest = [0, 1, 3]
+    scale = np.maximum(sigma, np.abs(y4[:, rest] - yhat4[:, rest]).mean(axis=(1, 2)))
+    fold = calibrate_model(y4[:, rest], yhat4[:, rest], scale, _pi(method="conformal"))[80]
+    lo, hi = finalize_bounds(*residual_bounds(yhat4[:, 2:3], scale, fold["q_lo"], fold["q_hi"]), None)
+    expected = interval_metrics(y4[:, 2:3], lo, hi, sigma, 80)
+    for k in expected:
+        np.testing.assert_allclose(res["metrics"][k][:, 2], expected[k], rtol=1e-12, err_msg=k)
+
+
+def _stuck(share, one_off, seed=0, n=400, w=3, h=7, hist=365):
+    """Poisson series with a weekly season, seasonal-naive forecasts, and a share of series whose history is stuck at
+    one value (one_off: except one day, one higher) and which then move (Poisson around it) in the W backtest windows
+    and a hold-out window. Returns the history, the windows (N, W + 1, H) and their forecasts, and the stuck mask."""
+    rng = np.random.default_rng(seed)
+    lam = rng.gamma(2.0, 5.0, n) + 0.5
+    t = hist + (w + 1) * h
+    y = rng.poisson(lam[:, None] * (1 + 0.3 * np.sin(2 * np.pi * np.arange(t) / 7))[None, :]).astype(float)
+    stuck = np.arange(n) < int(share * n)
+    v = np.maximum(np.round(lam[stuck]), 1)
+    y[stuck, :hist] = v[:, None]
+    if one_off:
+        y[stuck, 100] = v + 1
+    y[stuck, hist:] = rng.poisson(np.repeat(v[:, None], t - hist, axis=1))
+    starts = [hist + k * h for k in range(w + 1)]
+    windows = np.stack([y[:, a:a + h] for a in starts], axis=1)
+    forecasts = np.stack([y[:, a - 7:a - 7 + h] for a in starts], axis=1)
+    return y[:, :hist], windows, forecasts, stuck
+
+
+def _stuck_scores(share, one_off, floor):
+    """Mean 95% width of the other series and coverage of the hold-out window, (others, stuck), with the default
+    scale (the history MAE floored at 0.03 x level) and with or without the backtest floor."""
+    hist, windows, forecasts, stuck = _stuck(share, one_off)
+    eps = resolve_prediction_intervals_conf({}).coverage.scale_floor
+    sigma = np.array([series_features(row, 7, scale_floor=eps)["sigma"] for row in hist])
+    pi = _pi(method="conformal", coverage={"backtest_scale_floor": floor})
+    r = calibrate_model(windows[:, :3], forecasts[:, :3], sigma, pi)[95]
+    lo, hi = finalize_bounds(*residual_bounds(forecasts[:, 3:], r["sigma"], r["q_lo"], r["q_hi"]), 0.0)
+    cover = ((windows[:, 3:] >= lo) & (windows[:, 3:] <= hi)).mean(axis=(1, 2))
+    width = (hi - lo).mean(axis=(1, 2))
+    return width[~stuck].mean(), cover[~stuck].mean(), (cover[stuck].mean() if stuck.any() else None)
+
+
+@pytest.mark.parametrize("one_off", [False, True])
+def test_stuck_series_widen_the_others_without_the_backtest_floor(one_off):
+    """5% of series stuck in their history and moving in the backtest: with the history scale alone (floored at
+    0.03 x level), the other series' 95% intervals widen and over-cover, and the stuck series under-cover."""
+    base, _, _ = _stuck_scores(0.0, one_off, floor=False)
+    width, cover, cover_stuck = _stuck_scores(0.05, one_off, floor=False)
+    assert width > 1.1 * base and cover > 0.97 and cover_stuck < 0.6
+
+
+@pytest.mark.parametrize("one_off", [False, True])
+@pytest.mark.parametrize("share", [0.03, 0.05, 0.10])
+def test_the_backtest_floor_keeps_the_others_intervals_next_to_stuck_series(share, one_off):
+    """With the backtest floor the other series' intervals stay within 5% of those without stuck series, their
+    coverage near 95%, and the stuck series cover at least 0.8."""
+    base, _, _ = _stuck_scores(0.0, one_off, floor=True)
+    width, cover, cover_stuck = _stuck_scores(share, one_off, floor=True)
+    assert width < 1.05 * base and 0.93 < cover < 0.96 and cover_stuck > 0.8
 
 
 # --- The Spark path -----------------------------------------------------------------------------------------------

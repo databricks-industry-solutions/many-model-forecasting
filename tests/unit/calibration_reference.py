@@ -18,7 +18,7 @@ from mmf_sa.intervals.calibration_scoring import _add_intervals, median_correcti
 from mmf_sa.intervals.config import interval_levels
 from mmf_sa.intervals.conformal import (
     MARGINAL_POOL, MEAN_ABS_REQUEST, OTHER_GROUP, SERIES_SCALE, conformal_rank, cqr_lower_from_statistics,
-    finalize_bounds, fit_from_statistics, fit_plan, interval_metrics, scaled_absolute_error, score_cubes,
+    finalize_bounds, fit_from_statistics, fit_plan, fold_scales, interval_metrics, scaled_absolute_error, score_cubes,
     series_scale_factors, shrinkage_weight, stat_requests, upper_quantile, window_bounds, wis_from_metrics,
 )
 from mmf_sa.intervals.features import ABC_SHARES, SB_ADI, SB_CV2
@@ -185,8 +185,11 @@ def calibrate_model(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lowe
     Returns: dict level -> dict with
         method ("conformal", "cqr" or "native"), score, target, q_lo and q_hi (N, H), infinite (N,),
         shrinkage_weight (float, or None), metrics {name: (N, W) array} computed leave-one-window-out
-        (empty when W < 2), native_metrics {name: (N, W) array} for the uncorrected native band, and
-        level_free {name: (N, W) array}: scaled_ae, wis and native_wis (the same dict for every level).
+        (empty when W < 2), native_metrics {name: (N, W) array} for the uncorrected native band,
+        level_free {name: (N, W) array}: scaled_ae, wis and native_wis (the same dict for every level), and sigma
+        (N,), the scale the scoring applies q_lo and q_hi with (fold_scales of every window).
+    The scores of each fold divide by that fold's scale (fold_scales); the metrics by the history scale sigma, so
+    that they compare across models.
     """
     _check_cube("y", y)
     _check_cube("yhat", yhat)
@@ -196,16 +199,17 @@ def calibrate_model(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lowe
         raise ValueError("sigma must be positive, with one value per series")
     has_band = native is not None
     plan = fit_plan(pi_conf, has_band, model)
+    scales = fold_scales(sigma, y, yhat, plan["backtest_scale_floor"])
     results = {}
     for level in interval_levels(pi_conf):
         band = _native_band(native, level, n, w, h)
         if band is not None and clip_lower is not None:
             # Calibration and forecast bands are clipped alike.
             band = (np.maximum(band[0], clip_lower), band[1])
-        cubes = score_cubes(plan, y, yhat, sigma, band)
-
-        def fit(idx):
-            sub = {k: v[:, idx] for k, v in cubes.items()}
+        def fit(fold):
+            idx = np.arange(w) if fold == w else np.delete(np.arange(w), fold)
+            sub_band = None if band is None else (band[0][:, idx], band[1][:, idx])
+            sub = score_cubes(plan, y[:, idx], yhat[:, idx], scales[:, fold], sub_band)
             pools = pools_for(plan, labels, n, len(idx))
             sub, scale_stats = series_scale_inputs(plan, sub, pools)
             m_lo = None
@@ -219,15 +223,16 @@ def calibrate_model(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lowe
             return fit_from_statistics(plan, level, sub, pools, stats, m_lo, horizon=h)
 
         def bounds(q_lo, q_hi, j):
+            # Window j is scored with the fit that left it out, at that fold's scale.
             b = None if band is None else (band[0][:, j:j + 1], band[1][:, j:j + 1])
-            return window_bounds(plan, yhat[:, j:j + 1], b, sigma, q_lo, q_hi)
+            return window_bounds(plan, yhat[:, j:j + 1], b, scales[:, j], q_lo, q_hi)
 
-        q_lo, q_hi, infinite = fit(np.arange(w))
+        q_lo, q_hi, infinite = fit(w)
         metrics = {}
         if w >= 2:
             per_window = []
             for j in range(w):
-                lo, hi = finalize_bounds(*bounds(*fit(np.delete(np.arange(w), j))[:2], j), clip_lower)
+                lo, hi = finalize_bounds(*bounds(*fit(j)[:2], j), clip_lower)
                 per_window.append(interval_metrics(y[:, j:j + 1], lo, hi, sigma, level))
             metrics = {k: np.stack([m[k] for m in per_window], axis=1) for k in per_window[0]}
         native_metrics = {}
@@ -240,7 +245,7 @@ def calibrate_model(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lowe
             "method": plan["kind"], "score": plan["score"], "target": plan["target"], "q_lo": q_lo, "q_hi": q_hi,
             "infinite": np.asarray(infinite, dtype=bool),
             "shrinkage_weight": shrinkage_weight(plan, w, h),
-            "metrics": metrics, "native_metrics": native_metrics,
+            "metrics": metrics, "native_metrics": native_metrics, "sigma": scales[:, w],
         }
     level_free = _level_free_metrics(y, yhat, sigma, results, interval_levels(pi_conf), native is not None)
     for r in results.values():

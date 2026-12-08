@@ -232,6 +232,9 @@ def fit_plan(pi_conf, has_band: bool, model: Optional[str] = None) -> dict:
         # pool_horizon "auto" pools a series' horizon steps when it has fewer windows than this.
         "pool_windows": windows_for_finite_bounds(max(interval_levels(pi_conf))),
         "min_scores_per_group": cov["min_scores_per_group"],
+        # Scores divide by a scale: floored at the series' backtest MAE (fold_scales) unless they are not normalized.
+        "backtest_scale_floor": bool(cov["backtest_scale_floor"]) and (
+            kind != "conformal" or pi_conf["score"] == "signed_normalized") and kind != "native",
         # Without group_col there are no groups, whatever labels are passed (as the Spark path's label_column).
         "grouped": cov["group_col"] is not None,
     }
@@ -336,6 +339,23 @@ def cqr_lower_from_statistics(plan, level, cubes, pools, stats):
     n, w, h = cubes["slo"].shape
     a = 1 - level / 100
     return _pooled_upper(stats, pools, cubes, "slo", 1 - a / 2, plan["kappa"], w, h)
+
+
+def fold_scales(sigma: np.ndarray, y: np.ndarray, yhat: np.ndarray, floor: bool) -> np.ndarray:
+    """
+    The scale of each series in every fold, (N, W + 1): column j < W leaves window j out (the leave-one-window-out
+    fits), column W uses every window (the calibration). Without floor, the history scale sigma in every fold; with it,
+    max(sigma, the series' mean |y - yhat| over the fold's windows), so that a history much calmer than the backtest
+    (a series stuck at one value, then moving) cannot give scores that set its pool's tail. The held-out window never
+    enters its own fold's scale. The Spark path computes the same from sums per window (calibrate_model_spark).
+    """
+    n, w, _ = y.shape
+    sigma = np.asarray(sigma, dtype=float)
+    if not floor:
+        return np.repeat(sigma[:, None], w + 1, axis=1)
+    err = np.abs(y - yhat)
+    folds = [np.delete(np.arange(w), j) for j in range(w)] + [np.arange(w)]
+    return np.stack([np.maximum(sigma, err[:, idx].mean(axis=(1, 2))) if len(idx) else sigma for idx in folds], axis=1)
 
 
 def step_ratio(g: np.ndarray, pooled: np.ndarray, spread: np.ndarray, default_sign: float) -> np.ndarray:

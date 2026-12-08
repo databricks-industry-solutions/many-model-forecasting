@@ -40,6 +40,10 @@ DEFAULT_PREDICTION_INTERVALS: Dict[str, Any] = {
         # scores set a pool's tail (tests/validation/POOLING_VALIDATION.md, "Scale floor"). 0 keeps the MAE alone (the
         # level when the MAE is 0).
         "scale_floor": 0.03,
+        # Floor each series' scale at its own mean |y - yhat| over the calibration windows (per model; per fold for the
+        # leave-one-window-out metrics, without the held-out window), so that a history much calmer than the backtest
+        # cannot give scores that set a pool's tail.
+        "backtest_scale_floor": False,
     },
     "score": "signed_normalized",
     "clip_lower": "auto",
@@ -181,6 +185,8 @@ def resolve_prediction_intervals_conf(
         raise ConfigurationError("settings.coverage.shrinkage_kappa must be a positive number")
     if not _is_number(cov["scale_floor"]) or not 0 <= cov["scale_floor"] < float("inf"):
         raise ConfigurationError("settings.coverage.scale_floor must be a number >= 0")
+    if not isinstance(cov["backtest_scale_floor"], bool):
+        raise ConfigurationError("settings.coverage.backtest_scale_floor must be true or false")
     if cov["pool_horizon"] not in ("auto", True, False):
         raise ConfigurationError("settings.coverage.pool_horizon must be 'auto', true or false")
 

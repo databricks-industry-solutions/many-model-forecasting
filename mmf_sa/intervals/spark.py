@@ -313,10 +313,32 @@ def score_columns(plan: dict, level_index: int, clip_lower):
 
 
 def folded(long: DataFrame, w: int) -> DataFrame:
-    """Rows of every fold: fold W (all windows) and fold j < W (leave window j out), with the fold's pool."""
+    """
+    Rows of every fold: fold W (all windows) and fold j < W (leave window j out), with the fold's pool and the fold's
+    scale as sigma (from _sigmas, see fold_scale_column).
+    """
     folds = F.filter(F.sequence(F.lit(0), F.lit(w)), lambda f: f != F.col("window"))
     return (long.withColumn("fold", F.explode(folds))
-            .withColumn("pool", F.when(F.col("fold") == w, F.col("pool_full")).otherwise(F.col("pool_lowo"))))
+            .withColumn("pool", F.when(F.col("fold") == w, F.col("pool_full")).otherwise(F.col("pool_lowo")))
+            .withColumn("sigma", F.element_at("_sigmas", F.col("fold") + 1)))
+
+
+def fold_scale_column(long: DataFrame, series_col: str, w: int, h: int, floor: bool) -> DataFrame:
+    """
+    long with _sigmas, each series' scale in every fold (W + 1 values, fold j < W leaving window j out, fold W using
+    every window), as intervals.conformal.fold_scales: the history scale sigma, floored with floor at the series'
+    mean |y - yhat| over the fold's windows, from its sums per window.
+    """
+    if not floor:
+        return long.withColumn("_sigmas", F.array(*[F.col("sigma")] * (w + 1)))
+    sums = (long.groupBy(series_col, "window").agg(F.sum(F.abs(F.col("y") - F.col("yhat"))).alias("_abs"))
+            .groupBy(series_col).agg(F.sum("_abs").alias("_total"),
+                                     F.map_from_entries(F.collect_list(F.struct("window", "_abs"))).alias("_by_w")))
+    sigma, total = F.col("sigma"), F.col("_total")
+    folds = [F.greatest(sigma, (total - F.element_at("_by_w", F.lit(j))) / F.lit(float((w - 1) * h))) if w >= 2
+             else sigma for j in range(w)] + [F.greatest(sigma, total / F.lit(float(w * h)))]
+    return (long.join(sums, on=series_col, how="inner")
+            .withColumn("_sigmas", F.array(*folds)).drop("_total", "_by_w"))
 
 
 def series_scale_scores(folded_rows: DataFrame, series_col: str, plan: dict, e) -> Tuple[DataFrame, DataFrame]:
@@ -408,18 +430,27 @@ def _folds(w: int):
     return range(w + 1) if w >= 2 else [w]
 
 
+def _fold_cubes(plan, y, yhat, scales, band, w, fold):
+    """Scores of one fold's windows at the fold's scale (scales (N, W + 1), the batch's _sigmas)."""
+    idx = np.arange(w) if fold == w else np.delete(np.arange(w), fold)
+    sub_band = None if band is None else (band[0][:, idx], band[1][:, idx])
+    return score_cubes(plan, y[:, idx], yhat[:, idx], scales[:, fold], sub_band)
+
+
+def _batch_scales(firsts) -> np.ndarray:
+    return np.stack([np.asarray(v, dtype=float) for v in firsts["_sigmas"]])
+
+
 def batch_udf_lower(pdf, *, plan, level, w, h, clip_lower, stats, series_col):
     """Phase 1 of the adaptive CQR split: per fold, the lower-tail misses of the corrected band over a batch."""
     y, yhat, bands, _, firsts, pools = _batch_cubes(pdf, series_col, 1, True, w, h)
-    sigma = firsts["sigma"].to_numpy(dtype=float)
+    scales = _batch_scales(firsts)
     band = bands[0]
     if clip_lower is not None:
         band = (np.maximum(band[0], clip_lower), band[1])
-    cubes = score_cubes(plan, y, yhat, sigma, band)
     rows = []
     for fold in _folds(w):
-        idx = np.arange(w) if fold == w else np.delete(np.arange(w), fold)
-        sub = {k: v[:, idx] for k, v in cubes.items()}
+        sub = _fold_cubes(plan, y, yhat, scales, band, w, fold)
         q_lo, _ = cqr_lower_from_statistics(plan, level, sub, pools["full" if fold == w else "lowo"],
                                                 stats[fold])
         rows.append((fold, int((sub["slo"] > q_lo[:, None, :]).sum()), int(sub["slo"].size)))
@@ -431,7 +462,8 @@ def batch_udf_final(pdf, *, plan, levels, has_band, w, h, clip_lower, stats, m_l
     y, yhat, bands, dates, firsts, pools = _batch_cubes(pdf, series_col, len(levels), has_band, w, h)
     n = len(firsts)
     ids = firsts[series_col].to_numpy(dtype=object)
-    sigma = firsts["sigma"].to_numpy(dtype=float)
+    sigma = firsts["sigma"].to_numpy(dtype=float)  # the history scale: the metrics divide by it
+    scales = _batch_scales(firsts)                 # the scores' and bounds' scale of every fold
     pool_key = (np.full(n, "", dtype=object) if plan["kind"] == "native"
                 else np.full(n, MARGINAL_POOL, dtype=object) if plan["target"] == "marginal"
                 else pools["full"])
@@ -450,11 +482,9 @@ def batch_udf_final(pdf, *, plan, levels, has_band, w, h, clip_lower, stats, m_l
         band = bands.get(i)
         if band is not None and clip_lower is not None:
             band = (np.maximum(band[0], clip_lower), band[1])
-        cubes = score_cubes(plan, y, yhat, sigma, band)
 
         def fit(fold):
-            idx = np.arange(w) if fold == w else np.delete(np.arange(w), fold)
-            sub = {k: v[:, idx] for k, v in cubes.items()}
+            sub = _fold_cubes(plan, y, yhat, scales, band, w, fold)
             return fit_from_statistics(plan, lv, sub, pools["full" if fold == w else "lowo"], stats[lv][fold],
                                            m_lo.get((lv, fold)), horizon=h)
 
@@ -466,7 +496,7 @@ def batch_udf_final(pdf, *, plan, levels, has_band, w, h, clip_lower, stats, m_l
             "q_lo": q_lo.ravel(), "q_hi": q_hi.ravel(), "n_windows": w,
             "shrinkage_weight": shrinkage_weight(plan, w, h),
             "infinite_bound": np.repeat(np.asarray(inf, dtype=bool), h), "clip_lower": clip_lower,
-            "sigma": np.repeat(sigma, h),
+            "sigma": np.repeat(scales[:, w], h),
             "abc_class": np.repeat(firsts["abc_class"].to_numpy(dtype=object), h),
             "xyz_class": np.repeat(firsts["xyz_class"].to_numpy(dtype=object), h),
             "sb_class": np.repeat(firsts["sb_class"].to_numpy(dtype=object), h),
@@ -476,8 +506,8 @@ def batch_udf_final(pdf, *, plan, levels, has_band, w, h, clip_lower, stats, m_l
             for j in range(w):
                 fq_lo, fq_hi, _ = fit(j)
                 b = None if band is None else (band[0][:, j:j + 1], band[1][:, j:j + 1])
-                add_metrics(j, lv, *finalize_bounds(*window_bounds(plan, yhat[:, j:j + 1], b, sigma, fq_lo, fq_hi),
-                                                    clip_lower), False)
+                add_metrics(j, lv, *finalize_bounds(*window_bounds(plan, yhat[:, j:j + 1], b, scales[:, j], fq_lo,
+                                                                   fq_hi), clip_lower), False)
         if band is not None:
             for j in range(w):
                 add_metrics(j, lv, *finalize_bounds(band[0][:, j:j + 1], band[1][:, j:j + 1], clip_lower), True)
@@ -516,7 +546,7 @@ def lower_miss_rates(long: DataFrame, series_col: str, plan: dict, level: float,
     totals = (
         long.select(series_col, "_bucket", "window", "window_date", "step", "y", "yhat",
                     F.col(f"lo_{level_index}").alias("lo_0"), F.col(f"hi_{level_index}").alias("hi_0"),
-                    "sigma", "pool_full", "pool_lowo")
+                    "sigma", "_sigmas", "pool_full", "pool_lowo")
         .groupBy("_bucket").applyInPandas(fn, schema)
         .groupBy("fold").agg(F.sum("misses").alias("misses"), F.sum("n").alias("n"))
         .toPandas()
@@ -626,6 +656,7 @@ def calibrate_model_spark(spark: SparkSession, eval_sdf: DataFrame, features: Da
     feats = features.withColumn("_label", label if label is not None else F.lit(MARGINAL_POOL))
     long = long.join(feats.select(series_col, "sigma", "_label", "abc_class", "xyz_class", "sb_class"),
                      on=series_col, how="inner")
+    long = fold_scale_column(long, series_col, w, h, plan["backtest_scale_floor"])
     pools = merged_pools(spark, long.select(series_col, "_label").distinct(), plan, w, label is not None)
     base = long.join(F.broadcast(pools), on="_label", how="left").drop("_label").withColumn(
         "_bucket", bucket_column(series_col, n_kept))
@@ -643,7 +674,7 @@ def calibrate_model_spark(spark: SparkSession, eval_sdf: DataFrame, features: Da
                     out[c] = out[c].astype(t)
             return out.reindex(columns=[f.name for f in output_schema(series_col).fields])
 
-        cols = [series_col, "_bucket", "window", "window_date", "step", "y", "yhat", "sigma", "pool_full",
+        cols = [series_col, "_bucket", "window", "window_date", "step", "y", "yhat", "sigma", "_sigmas", "pool_full",
                 "pool_lowo", "abc_class", "xyz_class", "sb_class"]
         if has_quantiles:
             cols += [f"{side}_{i}" for i in range(len(levels)) for side in ("lo", "hi")]
