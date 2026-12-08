@@ -5,13 +5,16 @@ Tests cover:
   backtest model with the backtest region as validation data, and the curves are logged to the run, linked to the
   logged models; without it, or for models without support, models are fit as before and nothing is logged
 - A failure to log the curves does not fail the evaluation
-- MLForecastLGBM and the plain NeuralForecast models record a training curve, and a validation curve when given
-  validation data, without changing the trained model
+- MLForecastLGBM, MLForecastAutoLGBM and the plain NeuralForecast models record a training curve, and a validation
+  curve when given validation data, without changing the trained model
+- The LightGBM validation curve is LightGBM's own loss on the validation data, and needs the l2 metric
 - NeuralForecast only validates when every series has all the validation dates
 - The curves stay finite with a series of zeros only (intermittent data)
-- The models with hyperparameter tuning do not record curves yet
+- The NeuralForecast models with hyperparameter tuning only record the training loss and never train on the
+  validation data
 """
 import contextlib
+import copy
 import importlib
 import logging
 from types import SimpleNamespace
@@ -201,6 +204,49 @@ def test_lgbm_records_only_the_train_loss_without_validation_data(empty_validati
     assert _steps(model.training_curves["train_loss"]) == [1, 2, 3, 4, 5]
 
 
+def test_lgbm_validation_loss_is_lightgbms_loss_on_the_validation_data():
+    train, val = _split(_series())
+    model = _model("MLForecastLGBM", model_params={"n_estimators": 20})
+    model.fit(train, record_curves=True, val_df=val)
+
+    # LightGBM's own curve: the same model trained with the validation rows as its eval_set.
+    reference = _model("MLForecastLGBM", model_params={"n_estimators": 20})
+    x, y = copy.deepcopy(reference.model).preprocess(train, return_X_y=True, **reference._fit_kwargs)
+    rows = copy.deepcopy(reference.model).preprocess(pd.concat([train, val]), **reference._fit_kwargs)
+    rows = rows[rows["ds"] > train["ds"].max()]
+    lgbm = reference.model.models["lgb"].fit(x, y, eval_set=[(rows[x.columns], rows["y"])])
+    np.testing.assert_allclose([loss for _, loss in model.training_curves["val_loss"]],
+                               lgbm.evals_result_["valid_0"]["l2"], rtol=1e-6)
+
+
+def test_lgbm_has_no_validation_curve_with_another_metric(caplog):
+    train, val = _split(_series())
+    model = _model("MLForecastLGBM", model_params={"n_estimators": 5, "objective": "l1"})
+    with caplog.at_level(logging.WARNING):
+        model.fit(train, record_curves=True, val_df=val)
+
+    assert set(model.training_curves) == {"train_loss"}
+    assert "LightGBM's metric is l1, not l2" in caplog.text
+
+
+AUTO_LGBM_CONF = {"num_samples": 3,
+                  "model_hp_space": {"n_estimators": [5, 15], "num_leaves": [4, 8], "min_child_samples": [5, 10]}}
+
+
+def test_auto_lgbm_records_the_curves_of_the_best_model_without_changing_it():
+    train, val = _split(_series())
+    plain = _model("MLForecastAutoLGBM", **AUTO_LGBM_CONF)
+    plain.fit(train)
+    with_curves = _model("MLForecastAutoLGBM", **AUTO_LGBM_CONF)
+    with_curves.fit(train, record_curves=True, val_df=val)
+
+    curves = with_curves.training_curves
+    trees = with_curves.model.models_["lgb"].models_["lgb"].n_estimators
+    assert set(curves) == {"train_loss", "val_loss"}
+    assert _steps(curves["train_loss"]) == _steps(curves["val_loss"]) == list(range(1, trees + 1))
+    np.testing.assert_array_equal(_forecast(plain, train), _forecast(with_curves, train))
+
+
 # NeuralForecast validates every val_check_steps (100), or at max_steps when that is lower.
 NF_CONF = {"max_steps": 10, "batch_size": 4}
 
@@ -252,11 +298,18 @@ def test_curves_stay_finite_with_a_series_of_zeros_only(name, conf):
     np.testing.assert_array_equal(_forecast(plain, train), _forecast(with_curves, train))
 
 
+AUTO_NF_CONF = {"max_steps": 10, "num_samples": 2}
+
+
 @pytest.mark.parametrize("name", [
     "NeuralForecastAutoRNN", "NeuralForecastAutoLSTM", "NeuralForecastAutoNBEATSx", "NeuralForecastAutoNHITS",
-    "NeuralForecastAutoTiDE", "NeuralForecastAutoPatchTST", "MLForecastAutoLGBM",
+    "NeuralForecastAutoTiDE", "NeuralForecastAutoPatchTST",
 ])
-def test_models_with_hyperparameter_tuning_do_not_record_curves_yet(name):
-    model_conf = ModelRegistry.load_models_conf()["models"][name]
-    module = importlib.import_module(model_conf["module"])
-    assert not getattr(module, model_conf["model_class"]).training_curves_supported
+def test_auto_neuralforecast_records_the_training_loss_and_never_trains_on_the_validation_data(name):
+    train, val = _split(_series())
+    model = _model(name, **AUTO_NF_CONF)
+    model.fit(train, record_curves=True, val_df=val)
+
+    assert set(model.training_curves) == {"train_loss"}
+    assert _steps(model.training_curves["train_loss"]) == list(range(1, 11))
+    assert model.model.last_dates.max() == train["ds"].max()
