@@ -5,6 +5,7 @@ import mlflow
 from mlflow.models import ModelSignature, infer_signature
 from mlflow.types.schema import Schema, ColSpec
 from neuralforecast import NeuralForecast
+from neuralforecast.common._base_auto import BaseAuto
 from mmf_sa.models.abstract_model import ForecastingRegressor, MODEL_PIP_REQUIREMENTS
 from neuralforecast.auto import (
     RNN,
@@ -30,6 +31,9 @@ _logger = logging.getLogger(__name__)
 
 
 class NeuralFcForecaster(ForecastingRegressor):
+    # All record the training loss; only the models without hyperparameter tuning also validate on val_df (fit).
+    training_curves_supported = True
+
     def __init__(self, params):
         super().__init__(params)
         self.params = params
@@ -339,6 +343,8 @@ class NeuralFcForecaster(ForecastingRegressor):
         validation steps; MLflow would also copy metrics of step 0 to the models logged after them in the run.
         """
         m = self.model.models[0]
+        if isinstance(m, BaseAuto):
+            m = m.model  # the model retrained with the best configuration, without validation data
         curves = {"train_loss": [(int(step) + 1, float(loss)) for step, loss in m.train_trajectories]}
         if m.valid_trajectories:
             curves["val_loss"] = [(int(step), float(loss)) for step, loss in m.valid_trajectories]
@@ -348,10 +354,13 @@ class NeuralFcForecaster(ForecastingRegressor):
         """
         Trains on x. With record_curves, records the loss curves in training_curves; with val_df too (the data after
         x, which the model does not train on), NeuralForecast also scores val_df every val_check_steps.
+
+        The Auto models only record the training loss: they hold back the last window of x to tune, then retrain on
+        all of x, and holding back val_df too would tune and retrain them on it.
         """
         if isinstance(self.model, NeuralForecast):
-            record_curves = record_curves and self.training_curves_supported
-            val_size = self._validation_size(x, val_df) if record_curves else 0
+            tuned = isinstance(self.model.models[0], BaseAuto)
+            val_size = self._validation_size(x, val_df) if record_curves and not tuned else 0
             static_pdf = self.prepare_static_features(x)
             if val_size:
                 # NeuralForecast trains on all but the last val_size steps of each series, i.e. on x, and scores those.
@@ -478,8 +487,6 @@ def get_loss_function(loss):
 
 
 class NeuralFcRNN(NeuralFcForecaster):
-    training_curves_supported = True
-
     def __init__(self, params):
         super().__init__(params)
         self.params = params
@@ -517,8 +524,6 @@ class NeuralFcRNN(NeuralFcForecaster):
 
 
 class NeuralFcLSTM(NeuralFcForecaster):
-    training_curves_supported = True
-
     def __init__(self, params):
         super().__init__(params)
         self.params = params
@@ -555,8 +560,6 @@ class NeuralFcLSTM(NeuralFcForecaster):
 
 
 class NeuralFcNBEATSx(NeuralFcForecaster):
-    training_curves_supported = True
-
     def __init__(self, params):
         super().__init__(params)
         self.params = params
@@ -591,8 +594,6 @@ class NeuralFcNBEATSx(NeuralFcForecaster):
 
 
 class NeuralFcNHITS(NeuralFcForecaster):
-    training_curves_supported = True
-
     def __init__(self, params):
         super().__init__(params)
         self.params = params
