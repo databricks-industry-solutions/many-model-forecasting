@@ -1,6 +1,6 @@
 """Constants of the series features (scale, classes), and the user columns of coverage.group_col.
 
-intervals.spark computes the features and classes; their numpy reference is tests/unit/calibration_reference.py.
+intervals.spark computes the features and classes (series_features, classify).
 """
 
 

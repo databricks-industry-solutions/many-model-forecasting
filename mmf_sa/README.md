@@ -421,7 +421,7 @@ calibrate_intervals(spark, train_data="cat.sch.uc_train_data", evaluation_output
 |---|---|
 | `mmf_sa/intervals/calibrator.py` | `calibrate_intervals` and `IntervalCalibrator`: run selection, reading the tables, the split of levels between CQR and conformal, writing the three output tables. |
 | `mmf_sa/intervals/conformal.py` | Pure numpy. The math of the calibration, run by `spark.py` in pandas UDFs: scores, conformal quantiles, shrinkage, CQR corrections, bounds and metrics. |
-| `mmf_sa/intervals/spark.py` | The same calibration distributed: exact pooled order statistics in Spark, the per-series combination in `applyInPandas`. Tests check it against `calibrate_model`, its numpy reference in `tests/unit/calibration_reference.py`. |
+| `mmf_sa/intervals/spark.py` | The same calibration distributed: exact pooled order statistics in Spark, the per-series combination in `applyInPandas`. Tests check its order statistics against a sort and a rank in numpy, and its fit against the experiment notebook that chose the defaults (`tests/unit/calibration_reference.py`, `test_calibration.py`). |
 | `mmf_sa/intervals/features.py` | Constants of the per-series scale and classes (ABC, XYZ, Syntetos-Boylan), and the user columns of `group_col`. |
 | `mmf_sa/intervals/calibration_config.py` | The calibration settings, their defaults and validation. |
 | `mmf_sa/intervals/calibration_scoring.py` | Applying the corrections to the forecasts (clipping, nesting), and the fallback for series without calibration. |
@@ -555,7 +555,7 @@ The pooling keys are checked together in `calibration_config`: `pool="group"` ne
 `pool="group"`. A setting given under both names is an error.
 
 **Why these defaults.** On 2,000 series of M5 and of M4 monthly with 3 backtest windows and the last horizon held out
-(`tests/validation/pi_calibration_coverage.py` and `pi_scale_candidates.py`, every model calibrated with conformal
+(`tests/validation/pi_calibration_coverage.py` and a comparison of per-series targets on its backtests, every model calibrated with conformal
 intervals), the `series` target over one pool reached
 0.76-0.80 held-out coverage at 80% and 0.93-0.95 at 95% for every model, within about half a point of ABC x XYZ pools,
 while `series_scale` under-covered M4 monthly (0.70-0.73 and 0.84-0.86). ABC x XYZ pools (`pool="group",

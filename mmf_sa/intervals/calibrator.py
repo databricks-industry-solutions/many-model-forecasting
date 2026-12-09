@@ -304,7 +304,7 @@ class IntervalCalibrator:
             return [(pi, backtest)]
         plain = backtest.drop(NATIVE_FIELD) if NATIVE_FIELD in backtest.columns else backtest
         if not native:
-            return [(pi, plain)]  # calibrate_model warns that the native method falls back to conformal
+            return [(pi, plain)]  # calibrate_model_spark warns that the native method falls back to conformal
         _logger.warning(f"{model}: no native quantiles for levels {rest}; they get conformal intervals, and "
                         f"levels {native} get calibrated native bands.")
         with_levels = lambda lv, extra: OmegaConf.merge(pi, OmegaConf.create({"levels": lv, "quantiles": None, **extra}))
@@ -498,8 +498,9 @@ class IntervalCalibrator:
 
     def fallback_corrections(self, cal: DataFrame) -> dict:
         """
-        Per-level median corrections for series without calibration rows: the statistics of
-        calibration_reference.fallback_stats, computed in Spark. Only levels x horizon rows are collected.
+        Per-level median corrections for series without calibration rows (FALLBACK_COLUMNS): per level and step, the
+        median q_lo and q_hi over the series; per level, the median sigma of the series (their step-1 rows) and the
+        most frequent method and score (the smallest on ties). Only levels x horizon rows are collected.
         """
         steps = cal.groupBy("level", "step").agg(
             expr("percentile(q_lo, 0.5)").alias("q_lo"), expr("percentile(q_hi, 0.5)").alias("q_hi"))

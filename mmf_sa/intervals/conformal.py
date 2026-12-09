@@ -2,7 +2,7 @@
 
 Backtest values are cubes of shape (N series, W windows, H steps). Interval levels are central levels in percent
 (80 means the 10%-90% interval). This is the math of the distributed calibration (intervals.spark), which runs it
-in pandas UDFs, shared with its numpy reference (calibrate_model in tests/unit/calibration_reference.py).
+in pandas UDFs.
 
 The math was ported from the experiment that chose the defaults.
 """

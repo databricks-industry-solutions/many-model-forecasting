@@ -2,8 +2,7 @@
 fallback corrections of series without calibration. The native interval columns of scoring_output are
 mmf_sa.intervals.scoring.
 
-Pandas, apart from the column names (intervals.scoring). The pandas reference (apply_calibration) and the builders of
-the calibration_output and metric rows are in tests/unit/calibration_reference.py.
+Pandas, apart from the column names (intervals.scoring).
 """
 from typing import Optional
 
@@ -106,7 +105,7 @@ def nest_bounds(level_bounds: dict, median: np.ndarray = None) -> dict:
 def _add_intervals(forecasts: pd.DataFrame, corrections, series_col: str, target: str, levels, output_format: str,
                    clip_lower, fallback: dict, fallback_sigma=None):
     """
-    Shared loop of apply_joined_corrections and its reference (calibration_reference.apply_calibration).
+    The loop of apply_joined_corrections over the series of a batch.
     corrections(i, sid, level) returns the series' correction dict for a level, or None. A series without one uses the
     fallback correction of the level, with its own scale fallback_sigma[i] when that is positive (else the fallback's
     median sigma): the median q is in units of sigma, the scale is the series'.
@@ -177,7 +176,8 @@ def apply_joined_corrections(batch: pd.DataFrame, series_col: str, target: str, 
     Parameters:
         fallback (dict): level -> correction dict used for series without calibration (median_corrections). A series
             with its own scale in FALLBACK_SIGMA_COLUMN uses it instead of the fallback's median sigma.
-    Returns: (pd.DataFrame, dict): As apply_calibration; the correction columns are dropped.
+    Returns: (pd.DataFrame, dict): The forecasts with the interval columns (forecast_quantiles and the correction
+        columns dropped), and the counts of series that used the fallback ("fallback") or got null bounds ("null").
     """
     levels = sorted(levels)
     cols = {(j, f): batch[correction_column(j, f)].to_numpy() for j in range(len(levels)) for f in CORRECTION_FIELDS
@@ -202,8 +202,8 @@ def apply_joined_corrections(batch: pd.DataFrame, series_col: str, target: str, 
 
 def median_corrections(stats: pd.DataFrame) -> dict:
     """
-    Fallback corrections per level, from the statistics of fallback_stats (FALLBACK_COLUMNS): one row per level and
-    step, with q_lo and q_hi, and the level's sigma, method and score.
+    Fallback corrections per level, from the statistics of IntervalCalibrator.fallback_corrections (FALLBACK_COLUMNS):
+    one row per level and step, with q_lo and q_hi, and the level's sigma, method and score.
     """
     fallback = {}
     for level, g in stats.sort_values(["level", "step"]).groupby("level"):

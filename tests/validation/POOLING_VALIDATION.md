@@ -195,7 +195,8 @@ CrostonSBA 0.826 / 0.945 and AutoETS (CQR) 0.800 / 0.950.
 **Implications for the plan.** Fix the default conformal target first and re-run these two datasets; then run the
 other datasets.
 
-**Done:** `pi_scale_candidates.py` compared scale statistics and weights on the same backtests, and the per-series
+**Done:** a comparison of scale statistics and weights on the same backtests (a notebook since removed, which ran
+on a numpy copy of the calibration that the tests no longer keep), and the per-series
 tail shrinkage over one pool (`coverage.target: series`) won; it is now the default. The rerun of
 `pi_calibration_coverage.py` with it gives, held-out at 80% / 95%: M4 monthly WindowAverage
 0.763 / 0.935 (was 0.707 / 0.850), CrostonSBA on M5 0.797 / 0.952, and the CQR models unchanged. ABC x XYZ is now the

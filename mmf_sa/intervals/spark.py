@@ -1,14 +1,15 @@
 """Distributed prediction-interval calibration.
 
-Spark counterpart of calibrate_model, the numpy reference in tests/unit/calibration_reference.py (for tests). Nothing
-that grows with the number of series is collected to the driver: only window/horizon counts, group-label counts, pool
-order statistics (pools x steps x requests), the adaptive-split miss rates, and scalars.
+The path calibrate_intervals runs, on the math of intervals.conformal. Nothing that grows with the number of series
+is collected to the driver: only window/horizon counts, group-label counts, pool order statistics (pools x steps x
+requests), the adaptive-split miss rates, and scalars.
 
 - Backtest rows are aligned and exploded to one row per series, window and step (long_backtest).
 - Pool quantiles are exact order statistics: row_number() over (fold, pool, step) ordered by score,
-  joined to the conformal ranks of each pool (pool_statistics). They equal numpy_pool_statistics.
+  joined to the conformal ranks of each pool (pool_statistics). Tests check them against a sort and a rank in numpy
+  (numpy_pool_statistics in tests/unit/calibration_reference.py).
 - The per-series combination, the corrections and the leave-one-window-out metrics run per series in
-  applyInPandas, with intervals.conformal.fit_from_statistics, as in the numpy reference.
+  applyInPandas, with intervals.conformal.fit_from_statistics.
 """
 import logging
 import uuid
@@ -120,7 +121,7 @@ def _mode(sdf: DataFrame, column: str) -> int:
 
 
 def mode_by(sdf: DataFrame, key: str, column: str) -> DataFrame:
-    """Most frequent value of column per key, the smallest on ties (as calibration_reference.mode_value)."""
+    """Most frequent value of column per key, the smallest on ties."""
     counts = sdf.groupBy(key, column).count()
     rank = Window.partitionBy(key).orderBy(F.col("count").desc(), F.col(column).asc())
     return counts.withColumn("_rn", F.row_number().over(rank)).filter(F.col("_rn") == 1).select(key, column)
@@ -190,13 +191,18 @@ def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: b
 def series_features(train: DataFrame, first_window: DataFrame, series_col: str, date_col: str, target: str,
                     season_length: int, periods: int, extra_cols=(), scale_floor: float = 0.0) -> DataFrame:
     """
-    Per-series scale and classification features in Spark SQL, as calibration_reference.series_features over the last
-    `periods` points before each series' first backtest window (missing or non-finite target values count as 0).
+    Per-series scale and classification features in Spark SQL, over the last `periods` points before each series'
+    first backtest window (missing or non-finite target values count as 0): sigma, the in-sample seasonal-naive MAE
+    (see scale_floor); level, the mean |y|; volume, the sum; cv = std / mean (population; infinite when the mean is
+    not positive); adi = points / non-zero points (the average demand interval); cv2 = (std / mean)^2 of the non-zero
+    points (0 with fewer than 2).
     Parameters:
         train (DataFrame): series_col (string), date_col (timestamp), target (double) and extra_cols.
         first_window (DataFrame): series_col and _first_window (timestamp).
         extra_cols: Group columns; each takes the series' first non-null value by date, as a string.
-        scale_floor (float): coverage.scale_floor, see calibration_reference.series_features.
+        scale_floor (float): coverage.scale_floor, epsilon. With 0, sigma is the MAE, or the level when the MAE is 0.
+            Above 0, sigma = sqrt(MAE^2 + (epsilon level)^2): the MAE, smoothly floored at epsilon times the level, so
+            that a near-constant history cannot give a near-zero scale.
     Returns: DataFrame: series_col, sigma, level (the mean |y| of the history), volume, cv, adi, cv2 and
         extra_cols, one row per series of first_window that has training rows.
     """
@@ -243,7 +249,11 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
 
 
 def classify(features: DataFrame, series_col: str) -> DataFrame:
-    """Syntetos-Boylan, ABC, XYZ and ABC x XYZ classes, as calibration_reference.classify_series (ties by series id)."""
+    """
+    Syntetos-Boylan classes (ADI and CV2 against SB_ADI and SB_CV2), ABC (cumulative shares of volume, largest first,
+    up to ABC_SHARES), XYZ (terciles of the rank by CV, X the least volatile; X for fewer than 3 series) and ABC x
+    XYZ. Ties are broken by series id.
+    """
     sb = (F.when((F.col("adi") < SB_ADI) & (F.col("cv2") < SB_CV2), "smooth")
           .when(F.col("adi") < SB_ADI, "erratic")
           .when(F.col("cv2") < SB_CV2, "intermittent").otherwise("lumpy"))
@@ -279,7 +289,10 @@ def label_column(pi_conf):
 
 
 def merged_pools(spark: SparkSession, labels: DataFrame, plan: dict, w: int, has_labels: bool) -> DataFrame:
-    """Small table label -> pool_full / pool_lowo (merged for W and W - 1 windows), as calibration_reference.pools_for.
+    """
+    Small table label -> pool_full / pool_lowo: the pool of each group label for the calibration (W windows) and the
+    leave-one-window-out folds (W - 1). A label with fewer than min_scores_per_group scores per step (series x
+    windows) merges into OTHER_GROUP; one pool (MARGINAL_POOL) for the marginal and native targets, or without labels.
     """
     counts = labels.groupBy("_label").agg(F.count(F.lit(1)).alias("_count")).toPandas()
     rows = []
@@ -343,7 +356,7 @@ def fold_scale_column(long: DataFrame, series_col: str, w: int, h: int, floor: f
 
 def series_scale_scores(folded_rows: DataFrame, series_col: str, plan: dict, e) -> Tuple[DataFrame, DataFrame]:
     """
-    The scaled scores es = e / c_i of the series_scale target per fold, as calibration_reference.series_scale_inputs:
+    The scaled scores es = e / c_i of the series_scale target per fold:
     c_i = (n_i d_i + kappa d_pool) / ((n_i + kappa) d_pool), with d_i the mean |e| of the series in the fold and
     d_pool that of its pool (1 when d_pool is 0).
     Returns: (rows with fold, pool, step, e and es; the small table fold, pool, _d_pool).
@@ -364,7 +377,7 @@ def series_scale_scores(folded_rows: DataFrame, series_col: str, plan: dict, e) 
 
 def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict) -> dict:
     """
-    Exact pool order statistics of every fold, as calibration_reference.numpy_pool_statistics.
+    Exact pool order statistics of every fold: row_number over (fold, pool, step) at the conformal ranks.
     Parameters:
         scored (DataFrame): Folded rows with fold, pool, step and the score columns.
         requests (dict): fold -> list of (score, q, upper, steps_pooled) requests.
@@ -511,7 +524,7 @@ def batch_udf_final(pdf, *, plan, levels, has_band, w, h, clip_lower, stats, m_l
         if band is not None:
             for j in range(w):
                 add_metrics(j, lv, *finalize_bounds(band[0][:, j:j + 1], band[1][:, j:j + 1], clip_lower), True)
-    # Level-free metrics, as _level_free_metrics in calibration_reference: scaled_ae, and the WIS of the calibrated
+    # Level-free metrics: scaled_ae, and the WIS of the calibrated
     # and of the native bands (from the msis of every level).
     level_free = {"scaled_ae": scaled_absolute_error(y, yhat, sigma)}
     if w >= 2:
@@ -633,7 +646,7 @@ def _band_statistics(spark: SparkSession, long: DataFrame, series_col: str, plan
 def calibrate_model_spark(spark: SparkSession, eval_sdf: DataFrame, features: DataFrame, series_col: str,
                           model: str, pi_conf, clip_lower, materializer: Materializer):
     """
-    Calibrates one model in Spark, as calibration_reference.calibrate_model.
+    Calibrates one model in Spark.
     Parameters:
         eval_sdf (DataFrame): The model's evaluation_output rows for the run (series_col as string).
         features (DataFrame): Per-series sigma, classes and group columns (series_col as string).

@@ -4,7 +4,8 @@ Tests cover:
 - Finite-sample conformal ranks and infinite-bound flags
 - Group merging, shrinkage limits, horizon pooling, clipping and uncrossing
 - Rejection of unknown CQR settings
-- Golden tests of calibrate_model against the reference experiment notebook that chose the defaults,
+- Golden tests of the calibration (numpy_fit, and calibrate_model_spark) against the reference experiment notebook
+  that chose the defaults,
   on a 30-series M5 sample:
   features and classes, residual conformal (marginal, group, series shrinkage),
   native bands and every CQR variant MMF accepts. The fixture is built by
