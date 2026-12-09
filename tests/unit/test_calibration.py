@@ -21,11 +21,13 @@ from mmf_sa.exceptions import ConfigurationError
 from mmf_sa.intervals import conformal
 from mmf_sa.intervals.calibration_config import resolve_clip_lower, resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
-    OTHER_GROUP, conformal_rank, cqr_bounds, finalize_bounds, interval_metrics, residual_bounds, scaled_absolute_error,
+    conformal_rank, cqr_bounds, finalize_bounds, interval_metrics, residual_bounds, scaled_absolute_error,
     step_ratio, wis_from_metrics,
 )
 
-from .calibration_reference import calibrate_model, classify_series, merge_small_groups, series_features
+from mmf_sa.intervals import spark as cs
+
+from .calibration_reference import numpy_fit, spark_fit
 
 GOLDEN = pathlib.Path(__file__).parent / "data" / "calibration_golden.npz"
 TOL = 1e-9
@@ -42,10 +44,8 @@ def _pi(method="conformal", **coverage):
 
 
 def _fit(scores, level, labels=None, **coverage):
-    """calibrate_model on residual scores (y = scores, yhat = 0, sigma = 1): q_lo, q_hi and infinite."""
-    n = len(scores)
-    r = calibrate_model(scores, np.zeros_like(scores), np.ones(n), _pi(**coverage), labels=labels)[level]
-    return r["q_lo"], r["q_hi"], r["infinite"]
+    """numpy_fit on residual scores (y = scores, yhat = 0, sigma = 1): q_lo, q_hi and infinite."""
+    return numpy_fit(scores, np.zeros_like(scores), np.ones(len(scores)), _pi(**coverage), level, labels=labels)
 
 
 # --- Ranks and small helpers -----------------------------------------------------------
@@ -75,13 +75,6 @@ def test_step_ratio_floors_its_denominator_and_clips_at_zero():
     np.testing.assert_allclose(step_ratio(np.array([[-1.0]]), np.array([0.0]), np.array([2.0]), -1.0), [[5.0]])
 
 
-def test_merge_small_groups():
-    labels = ["A"] * 5 + ["B"] * 2 + ["C"]
-    merged = merge_small_groups(labels, n_windows=3, min_scores_per_group=6)
-    assert list(merged) == ["A"] * 5 + ["B"] * 2 + [OTHER_GROUP]
-    assert list(merge_small_groups(labels, 3, 1)) == labels
-
-
 @pytest.fixture
 def scores():
     rng = np.random.default_rng(0)
@@ -107,12 +100,6 @@ def test_marginal_equals_group_with_one_label(scores):
     g = _fit(scores, 95, np.array(["x"] * 40, dtype=object), target="group", group_col="auto")
     for a, b in zip(m, g):
         np.testing.assert_array_equal(a, b)
-
-
-def test_rejects_non_finite_scores(scores):
-    scores[0, 0, 0] = np.nan
-    with pytest.raises(ValueError, match="non-finite"):
-        _fit(scores, 80, target="marginal")
 
 
 @pytest.mark.parametrize("key, value", [("cqr_score", "abs"), ("cqr_pool", "store"), ("cqr_tail_split", "upper")])
@@ -205,9 +192,24 @@ def _check(golden, key, y, lo, hi):
     assert m["width"].mean() == pytest.approx(expected["scaled_width"], abs=TOL), key
 
 
-def test_golden_features(golden):
-    rows = [series_features(y, season_length=7) for y in golden["hist_y"]]
-    classes = classify_series(pd.DataFrame(rows))
+@pytest.fixture(scope="module")
+def spark(spark_session):
+    spark_session.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+    spark_session.conf.set("spark.sql.shuffle.partitions", "4")
+    return spark_session
+
+
+def test_golden_features(golden, spark):
+    """spark.series_features and spark.classify on the notebook's histories (365 days before the first window)."""
+    ids = np.array([f"s{i:05d}" for i in range(len(golden["hist_y"]))], dtype=object)
+    start = pd.Timestamp("2024-01-01")
+    days = golden["hist_y"].shape[1]
+    train = spark.createDataFrame(pd.DataFrame({
+        "uid": np.repeat(ids, days), "ds": np.tile(pd.date_range(start, periods=days), len(ids)),
+        "y": golden["hist_y"].ravel().astype(float)}), "uid string, ds timestamp, y double")
+    first = spark.createDataFrame(pd.DataFrame({"uid": ids, "_first_window": start + pd.Timedelta(days=days)}))
+    feats = cs.series_features(train, first, "uid", "ds", "y", 7, days)  # scale_floor 0: the notebook's scale
+    classes = cs.classify(feats, "uid").toPandas().set_index("uid").loc[ids]
     np.testing.assert_allclose(classes["sigma"], golden["sigma"], rtol=0, atol=1e-12)
     np.testing.assert_array_equal(classes["sb_class"], golden["sb"])
     np.testing.assert_array_equal(classes["abc_class"], golden["abc"])
@@ -244,8 +246,8 @@ def test_golden_residual_conformal(golden, model, W, level, monkeypatch):
 
     for name, (target, labels, kappa) in methods.items():
         pi = _pi(target=target, group_col=None if labels is None else "auto", shrinkage_kappa=kappa or 10)
-        r = calibrate_model(y_cal, yhat_cal, sigma, pi, labels=labels)[level]
-        lo, hi = residual_bounds(yhat_test, sigma, r["q_lo"], r["q_hi"])
+        q_lo, q_hi, _ = numpy_fit(y_cal, yhat_cal, sigma, pi, level, labels=labels)
+        lo, hi = residual_bounds(yhat_test, sigma, q_lo, q_hi)
         # The notebook clipped lo at 0 without uncrossing residual bounds.
         _check(golden, (name, model, W, level), golden["Y_test"], np.maximum(lo, 0.0), hi)
 
@@ -295,12 +297,84 @@ def test_golden_cqr(golden, W, level):
                 "method": "cqr", "cqr_score": score, "cqr_tail_split": tail_split, "cqr_pool": pool,
                 "coverage": {"min_scores_per_group": 1, "shrinkage_kappa": kappa or 10, "backtest_scale_floor": 0.0,
                              "group_col": None if pool == "marginal" else "auto"}})
-            r = calibrate_model(golden["Y_cal"][:, -W:, :], yhat_cal[:, -W:, :], sigma, pi, labels=labels,
-                                native=native, clip_lower=0.0)[level]
-            assert r["method"] == "cqr"
-            lo, hi = cqr_bounds(yhat_test, lo_t, hi_t, sigma, r["q_lo"], r["q_hi"], score)
+            q_lo, q_hi, _ = numpy_fit(golden["Y_cal"][:, -W:, :], yhat_cal[:, -W:, :], sigma, pi, level, labels=labels,
+                                      band=native[level], clip_lower=0.0)
+            lo, hi = cqr_bounds(yhat_test, lo_t, hi_t, sigma, q_lo, q_hi, score)
             lo, hi = finalize_bounds(lo, hi, 0.0)
             _check(golden, (f"{variant}:{pool_name}", "AutoETS", W, level), golden["Y_test"], lo, hi)
+
+
+def _residual_methods(golden):
+    methods = {"marginal": ("marginal", None, None)}
+    for col in ("sb", "abc", "abc_xyz"):
+        methods[f"group:{col}"] = ("group", golden[col].astype(object), None)
+    for kappa in (5, 10, 20, 40):
+        methods[f"series_shrink_nW:abc_xyz:k{kappa}"] = ("series", golden["abc_xyz"].astype(object), kappa)
+        methods["series_shrink_nW" if kappa == 20 else f"series_shrink_nW:sb:k{kappa}"] = (
+            "series", golden["sb"].astype(object), kappa)
+    return methods
+
+
+def _cqr_pi(score, tail_split, pool, kappa):
+    return resolve_prediction_intervals_conf({
+        "method": "cqr", "cqr_score": score, "cqr_tail_split": tail_split, "cqr_pool": pool,
+        "coverage": {"min_scores_per_group": 1, "shrinkage_kappa": kappa or 10, "backtest_scale_floor": 0.0,
+                     "group_col": None if pool == "marginal" else "auto"}})
+
+
+@pytest.mark.parametrize("W", [3, 12])
+def test_spark_golden_residual_conformal(golden, spark, W, monkeypatch):
+    """
+    calibrate_model_spark on the notebook's backtests (CrostonSBA): its corrections equal numpy_fit's for every
+    residual variant, and its held-out metrics equal the notebook's wherever MMF's step-profile guard changes nothing
+    (the guard only touches some series of the small groups; numpy_fit with the notebook's profile finds them).
+    """
+    sigma = golden["sigma"]
+    yhat_cal = np.nan_to_num(np.maximum(golden["CrostonSBA_cal"], 0.0))[:, -W:, :]
+    yhat_test = np.nan_to_num(np.maximum(golden["CrostonSBA_test"], 0.0))
+    y_cal = golden["Y_cal"][:, -W:, :]
+    exact = 0
+    for name, (target, labels, kappa) in _residual_methods(golden).items():
+        pi = _pi(target=target, group_col=None if labels is None else "auto", shrinkage_kappa=kappa or 10)
+        got, _ = spark_fit(spark, y_cal, yhat_cal, sigma, pi, labels=labels)
+        for level in (80, 95):
+            q_lo, q_hi, _ = numpy_fit(y_cal, yhat_cal, sigma, pi, level, labels=labels)
+            np.testing.assert_allclose(got[level]["q_lo"], q_lo, rtol=0, atol=1e-12, err_msg=name)
+            np.testing.assert_allclose(got[level]["q_hi"], q_hi, rtol=0, atol=1e-12, err_msg=name)
+            with monkeypatch.context() as m:
+                m.setattr(conformal, "step_ratio", _notebook_step_ratio)
+                n_lo, n_hi, _ = numpy_fit(y_cal, yhat_cal, sigma, pi, level, labels=labels)
+            if np.array_equal(n_lo, q_lo) and np.array_equal(n_hi, q_hi):
+                lo, hi = residual_bounds(yhat_test, sigma, got[level]["q_lo"], got[level]["q_hi"])
+                _check(golden, (name, "CrostonSBA", W, level), golden["Y_test"], np.maximum(lo, 0.0), hi)
+                exact += 1
+    assert exact >= 8  # marginal and the three groups at both levels, at least
+
+
+@pytest.mark.parametrize("W", [3, 12])
+def test_spark_golden_cqr(golden, spark, W):
+    """calibrate_model_spark on the notebook's AutoETS backtests and bands: every CQR variant MMF accepts gives the
+    notebook's held-out metrics (the step-profile guard does not apply to CQR)."""
+    sigma = golden["sigma"]
+    yhat_cal = np.nan_to_num(np.maximum(golden["AutoETS_cal"], 0.0))[:, -W:, :]
+    yhat_test = np.maximum(golden["AutoETS_test"], 0.0)
+    native = {lv: tuple(_native(golden, side, lv, "cal", np.nan_to_num(np.maximum(golden["AutoETS_cal"], 0.0)))
+                        [:, -W:, :] for side in ("lo", "hi")) for lv in (80, 95)}
+    labels = golden["abc_xyz"].astype(object)
+    for variant, (score, tail_split) in CQR_VARIANTS.items():
+        for pool_name, (pool, kappa) in CQR_POOLS.items():
+            if f"{variant}:{pool_name}" in CQR_REJECTED:
+                continue
+            pi = _cqr_pi(score, tail_split, pool, kappa)
+            got, _ = spark_fit(spark, golden["Y_cal"][:, -W:, :], yhat_cal, sigma, pi, labels=labels, native=native,
+                               clip_lower=0.0)
+            for level in (80, 95):
+                assert got[level]["method"] == "cqr"
+                lo_t = np.maximum(_native(golden, "lo", level, "test", yhat_test), 0.0)
+                hi_t = _native(golden, "hi", level, "test", yhat_test)
+                lo, hi = finalize_bounds(*cqr_bounds(yhat_test, lo_t, hi_t, sigma, got[level]["q_lo"],
+                                                     got[level]["q_hi"], score), 0.0)
+                _check(golden, (f"{variant}:{pool_name}", "AutoETS", W, level), golden["Y_test"], lo, hi)
 
 
 def test_golden_covers_all_expected_rows(golden):

@@ -371,6 +371,22 @@ def test_spark_long_backtest_drops_non_finite_and_short_arrays(spark):
     assert len(out) == 0 and (dropped, kept) == (3, 0)
 
 
+def test_spark_merged_pools_by_hand(spark):
+    """Groups with fewer than min_scores_per_group scores per step (series x windows) merge into __other__, separately
+    for the calibration (W windows) and the leave-one-window-out folds (W - 1)."""
+    from mmf_sa.intervals.conformal import OTHER_GROUP, fit_plan
+    labels = spark.createDataFrame(pd.DataFrame({"uid": [f"s{i}" for i in range(8)],
+                                                 "_label": ["A"] * 5 + ["B"] * 2 + ["C"]}))
+    plan = fit_plan(_pi(method="conformal", coverage={"target": "group", "group_col": "auto",
+                                                      "min_scores_per_group": 6}), False)
+    pools = cs.merged_pools(spark, labels.select("uid", "_label").distinct(), plan, 3, True).toPandas()
+    pools = pools.set_index("_label")
+    # 3 windows: A 15 and B 6 scores per step stay, C 3 merges; 2 windows: B 4 merges too.
+    assert pools.loc["A", "pool_full"] == "A" and pools.loc["B", "pool_full"] == "B"
+    assert pools.loc["C", "pool_full"] == OTHER_GROUP
+    assert pools.loc["A", "pool_lowo"] == "A" and pools.loc["B", "pool_lowo"] == OTHER_GROUP
+
+
 def test_spark_pool_statistics_match_a_sort_and_rank(spark):
     """
     spark.pool_statistics, the exact order statistics of every fold, pool and step, against numpy_pool_statistics (a
