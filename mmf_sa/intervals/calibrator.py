@@ -13,8 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from omegaconf import DictConfig, OmegaConf
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import (
-    array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
-    min, row_number, struct, sum as sum_, to_timestamp, when,
+    abs as abs_, array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
+    min, round as round_, row_number, struct, sum as sum_, to_timestamp, when,
 )
 from pyspark.sql.types import ArrayType, DoubleType, MapType, StringType, StructField, StructType, TimestampType
 from pyspark.sql.window import Window
@@ -150,7 +150,12 @@ class IntervalCalibrator:
             raise ConfigurationError(f"settings.coverage.group_col: column(s) {missing} "
                                      "not found in train_data")
         # Over finite values: a single -inf would otherwise turn clip_lower "auto" off.
-        min_target = train.filter(calibration_spark._finite(col(target))).agg(min(col(target))).collect()[0][0]
+        y = col(target)
+        stats = train.filter(calibration_spark._finite(y)).agg(
+            min(y).alias("lo"), max(y).alias("hi"), max(abs_(y - round_(y))).alias("frac"),
+        ).collect()[0]
+        min_target = stats["lo"]
+        self.warn_if_not_volume(stats["lo"], stats["hi"], stats["frac"])
         train = self.feature_train(train, extra_cols)
         windows = first_window.withColumnRenamed("backtest_window_start_date", "_first_window")
         feats = materializer.cache(calibration_spark.series_features(
@@ -169,6 +174,26 @@ class IntervalCalibrator:
         classified.count()
         materializer.uncache(cached)
         return classified, 0.0 if min_target is None else float(min_target)
+
+    def warn_if_not_volume(self, lo, hi, frac) -> None:
+        """
+        One warning when group_col is "auto" (ABC x XYZ classes, made for volumes) and the training target looks like a
+        price (negative values) or a rate (every value in [0, 1], not all of them integers). On such targets ABC x XYZ
+        lost coverage in the pooling study (tests/validation/POOLING_VALIDATION.md: Traffic occupancy, EPF prices).
+        Parameters lo, hi, frac: the minimum, the maximum and the largest distance to an integer of the finite target
+        values (None when there is none). The result is not changed.
+        """
+        if self.pi.coverage.group_col != "auto" or lo is None:
+            return
+        if lo < 0:
+            kind = f"has negative values (minimum {lo:g}), like a price"
+        elif hi <= 1 and frac is not None and frac > 0:
+            kind = "lies in [0, 1], like a rate"
+        else:
+            return
+        _logger.warning(f"settings group_col='auto' pools by ABC x XYZ classes, which are made for volumes, but the "
+                        f"training target {kind}. On rates and prices they lost coverage in "
+                        "tests/validation/POOLING_VALIDATION.md (Traffic, EPF); pool='marginal' is recommended.")
 
     def feature_train(self, train: DataFrame, extra_cols=()) -> DataFrame:
         """train_data with the columns spark.series_features reads: series id (string), date, target, extra_cols."""

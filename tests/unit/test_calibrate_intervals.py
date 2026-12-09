@@ -255,6 +255,39 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
         spark.catalog.dropTempView(sc_view)
 
 
+def _volume_warnings(spark, caplog, transform, **coverage):
+    """The 'made for volumes' warnings of calibration_features on _train with its target transformed."""
+    train = _train(n_series=3)
+    train["y"] = transform(train["y"].to_numpy())
+    cal = _features_calibrator(spark, train, **coverage)
+    with caplog.at_level("WARNING"):
+        cal.calibration_features(_first_windows(spark, ["s0", "s1", "s2"]), cal.materializer())
+    return [r.getMessage() for r in caplog.records if "made for volumes" in r.getMessage()]
+
+
+def test_abc_xyz_on_a_target_with_negative_values_warns(spark, caplog):
+    """A price-like target (negative values) with group_col "auto": one warning; the result is unchanged."""
+    warnings = _volume_warnings(spark, caplog, lambda y: y - 8.0, group_col="auto")
+    assert len(warnings) == 1 and "negative values" in warnings[0] and "pool='marginal'" in warnings[0]
+
+
+def test_abc_xyz_on_a_rate_warns(spark, caplog):
+    """A rate-like target (every value in [0, 1], not integers) with group_col "auto": one warning."""
+    warnings = _volume_warnings(spark, caplog, lambda y: y / (y.max() + 1.0), group_col="auto")
+    assert len(warnings) == 1 and "[0, 1]" in warnings[0]
+
+
+@pytest.mark.parametrize("transform", [lambda y: y, lambda y: (y > 7).astype(float)], ids=["volume", "counts_0_1"])
+def test_abc_xyz_on_a_volume_does_not_warn(spark, caplog, transform):
+    """Volumes, including very sparse counts that are only 0 or 1, do not warn."""
+    assert _volume_warnings(spark, caplog, transform, group_col="auto") == []
+
+
+def test_one_pool_does_not_warn_on_a_price(spark, caplog):
+    """The warning is about ABC x XYZ pools only: the default (one pool) never warns."""
+    assert _volume_warnings(spark, caplog, lambda y: y - 8.0) == []
+
+
 def test_native_map_falls_back_to_the_bounds_row_by_row(spark_session):
     """An all-NULL y_quantiles column (pre-created, or left by an earlier quantile_map run) must not hide the bounds."""
     schema = "uid string, y_quantiles map<string,array<double>>, y_lo_80 array<double>, y_hi_80 array<double>"

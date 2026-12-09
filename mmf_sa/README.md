@@ -558,7 +558,9 @@ of series and 3 or 6 windows). On intermittent demand (M5, Car Parts, Online Ret
 worst-covered decile of series scale by 1-27 points and WIS by 1-6%, mostly for models without native intervals, at
 the same marginal coverage. They change little on smooth volumes (Hospital, London smart meters, Tourism, Electricity),
 and lose 1-10 points of coverage on rates and prices (Traffic occupancy, EPF electricity prices). So one pool stays the
-default, and ABC x XYZ is recommended for intermittent demand only.
+default, and ABC x XYZ is recommended for intermittent demand only. With `group_col="auto"`, `calibrate_intervals`
+logs a warning when the training target has negative values (like a price) or lies in [0, 1] without being integers
+(like a rate); the result is not changed.
 
 #### Scaling
 
