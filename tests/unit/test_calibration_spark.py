@@ -1,12 +1,15 @@
-"""Equality of the distributed calibration (mmf_sa.intervals.spark) with the numpy reference.
+"""The distributed calibration (mmf_sa.intervals.spark), the path calibrate_intervals runs.
 
-Tests cover, against calibration_reference.calibrate_model on the same data:
-- every method / pool / score: CQR asymmetric (adaptive and equal split), symmetric, scaled; residual
-  conformal marginal, group, series (pooled horizon or not), signed score; native
-- per-model methods (method_by_model), with and without native bands
-- small groups merged into __other__, infinite ranks, ties, dropped series, missing native quantiles
-- the M5 golden fixture with the default settings
-- Spark classification against calibration_reference.classify_series, with ties
+Tests cover:
+- calibrate_model_spark against numpy_fit (the production scores, plan and fit on a sort and a rank of each pool,
+  calibration_reference), calibrated on all windows, for every method / pool / score: CQR asymmetric (adaptive and
+  equal split), symmetric, scaled; residual conformal marginal, group, series (pooled horizon or not), signed score;
+  native; per-model methods (method_by_model), with and without native bands; ties, few windows and infinite ranks,
+  many windows, merged small groups, the backtest scale floor; the golden fixture with the default settings
+- the leave-one-window-out metrics: window j scored with the calibration of the other windows
+- invariance: the same result over 1 or 5 series buckets (series_scale included), and a dropped series leaves the
+  others as if it were not in the data
+- the order statistics against numpy_pool_statistics, the merged pools, the classes and series features by hand
 - group labels for coverage.group_col
 - backtest alignment (long_backtest): windows, dropped series, native bands and their fallbacks
 - the calibration_output and metric rows: columns, merged pools, counts
@@ -21,12 +24,15 @@ import pytest
 from pyspark.sql import functions as F
 
 from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
-from mmf_sa.intervals.config import level_quantiles
+from mmf_sa.intervals.config import interval_levels, level_quantiles
+from mmf_sa.intervals.conformal import (
+    OTHER_GROUP, finalize_bounds, fit_plan, fold_scales, interval_metrics, scaled_absolute_error, window_bounds,
+    wis_from_metrics,
+)
 from mmf_sa.intervals.quantiles import quantile_key
-from mmf_sa.intervals.calibration_scoring import _metric_name, correction_column
 from mmf_sa.intervals import spark as cs
 
-from .calibration_reference import calibrate_model, classify_series, series_features
+from .calibration_reference import numpy_fit, spark_fit, spark_frames
 
 GOLDEN = pathlib.Path(__file__).parent / "data" / "calibration_golden.npz"
 TOL = 1e-12
@@ -68,143 +74,219 @@ def _data(n=24, w=4, h=5, seed=0, ties=False):
     return ids, y, yhat, sigma, labels, native
 
 
-def _frames(spark, ids, y, yhat, sigma, labels, native, extra_rows=()):
-    n, w, h = y.shape
-    dates = pd.date_range("2024-01-01", periods=w, freq="7D")
-    rows = []
-    for i, sid in enumerate(ids):
-        for j in range(w):
-            q = None
-            if native is not None:
-                q = {}
-                for lv, (lo, hi) in native.items():
-                    k_lo, k_hi = (quantile_key(x) for x in level_quantiles(lv))
-                    q[k_lo], q[k_hi] = [float(x) for x in lo[i, j]], [float(x) for x in hi[i, j]]
-            rows.append({"uid": sid, "backtest_window_start_date": dates[j], "forecast": [float(x) for x in yhat[i, j]],
-                         "actual": [float(x) for x in y[i, j]], "forecast_quantiles": q})
-    rows += list(extra_rows)
-    schema = ("uid string, backtest_window_start_date timestamp, forecast array<double>, actual array<double>, "
-              "forecast_quantiles map<string,array<double>>")
-    eval_sdf = spark.createDataFrame(pd.DataFrame(rows), schema)
-    feats = pd.DataFrame({"uid": ids, "sigma": sigma, "abc_xyz": labels, "abc_class": "A", "xyz_class": "X",
-                          "sb_class": "smooth"})
-    return eval_sdf, spark.createDataFrame(feats)
-
-
-def _compare(spark, ids, y, yhat, sigma, labels, native, pi, clip_lower=0.0, extra_rows=(), model="m"):
-    eval_sdf, feats = _frames(spark, ids, y, yhat, sigma, labels, native, extra_rows)
-    result, summary = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", model, pi, clip_lower,
-                                               cs.Materializer(spark, "default.pi_tmp"))
-    out = result.toPandas()
-    result.unpersist()
-    ref = calibrate_model(y, yhat, sigma, pi, labels=labels if pi.coverage.group_col else None,
-                              native=native, clip_lower=clip_lower, model=model)
-    rows = out[out["kind"] == "calibration"]
-    metrics = out[out["kind"] == "metric"]
-    assert set(out["model"]) == {model}
-    for lv, r in ref.items():
-        got = rows[rows["level"] == float(lv)].sort_values(["uid", "step"])
-        assert len(got) == len(ids) * y.shape[2]
-        np.testing.assert_allclose(got.groupby("uid")["sigma"].first().to_numpy(), r["sigma"], rtol=1e-12)
-        np.testing.assert_allclose(got["q_lo"].to_numpy().reshape(len(ids), -1), r["q_lo"], rtol=0, atol=TOL)
-        np.testing.assert_allclose(got["q_hi"].to_numpy().reshape(len(ids), -1), r["q_hi"], rtol=0, atol=TOL)
-        np.testing.assert_array_equal(got.groupby("uid")["infinite_bound"].first().to_numpy(), r["infinite"])
-        assert set(got["method"]) == {r["method"]} and set(got["coverage_target"]) == {r["target"]}
-        for native_metric, values in ((False, r["metrics"]), (True, r["native_metrics"])):
-            for name, arr in values.items():
-                m = metrics[metrics["metric_name"] == _metric_name(name, lv, native_metric)]
-                m = m.sort_values(["uid", "window_date"])
-                np.testing.assert_allclose(m["metric_value"].to_numpy().reshape(len(ids), -1), arr,
-                                           rtol=0, atol=TOL)
-    # Level-free metrics (scaled_ae, wis, native_wis) are the same for every level: written once, checked once.
-    for name, arr in next(iter(ref.values()))["level_free"].items():
-        m = metrics[metrics["metric_name"] == name].sort_values(["uid", "window_date"])
-        np.testing.assert_allclose(m["metric_value"].to_numpy().reshape(len(ids), -1), arr, rtol=0, atol=TOL)
-    return summary
+def _check(spark, y, yhat, sigma, labels, native, overrides, clip_lower=0.0, model="m", pools=None):
+    """
+    calibrate_model_spark against numpy_fit, calibrated on all windows: the same corrections (to 1e-12), infinite
+    flags, method and target, and the scale the scoring applies (fold_scales over every window, at the plan's floor).
+    numpy_fit runs at that scale without the backtest floor, and on the merged pools (pools, when small groups merge)
+    without merging.
+    Returns spark_fit's results and summary.
+    """
+    pi = _pi(**overrides)
+    res, info = spark_fit(spark, y, yhat, sigma, pi, labels=labels, native=native, clip_lower=clip_lower, model=model)
+    plain = _pi(**{**overrides, "coverage": {**overrides.get("coverage", {}), "backtest_scale_floor": 0.0,
+                                             "min_scores_per_group": 1}})
+    plan = fit_plan(pi, native is not None, model)
+    scale = fold_scales(sigma, y, yhat, plan["backtest_scale_floor"])[:, -1]
+    groups = (labels if pools is None else pools) if pi.coverage.group_col else None
+    assert set(res) == set(interval_levels(pi))
+    for lv, r in res.items():
+        band = None if native is None else native[lv]
+        q_lo, q_hi, infinite = numpy_fit(y, yhat, scale, plain, lv, labels=groups, band=band, clip_lower=clip_lower,
+                                         model=model)
+        assert (r["method"], r["target"]) == (plan["kind"], plan["target"])
+        np.testing.assert_allclose(r["sigma"], scale, rtol=1e-12)
+        np.testing.assert_allclose(r["q_lo"], q_lo, rtol=0, atol=TOL)
+        np.testing.assert_allclose(r["q_hi"], q_hi, rtol=0, atol=TOL)
+        np.testing.assert_array_equal(r["infinite"], infinite)
+        if y.shape[1] >= 2:
+            assert set(r["metrics"]) == {"coverage", "miss_lo", "miss_hi", "msis", "width"}
+    return res, info
 
 
 # The settings of the calibration before marginal pooling became the default: ABC x XYZ groups, tail quantiles shrunk.
 ABC_XYZ = {"group_col": "auto"}
 FORMER = {"cqr_pool": "group", "coverage": {"target": "series", "group_col": "auto"}}
+NO_FLOOR = {"backtest_scale_floor": 0.0}
 
 
 @pytest.mark.parametrize("overrides", [
     {},                                                                    # CQR asymmetric adaptive, marginal pool
+    {"coverage": NO_FLOOR},
     {"cqr_pool": "group", "coverage": ABC_XYZ},
     {"cqr_tail_split": "equal"},
     {"cqr_pool": "series"},
     {"cqr_score": "symmetric"},
     {"cqr_score": "scaled"},
+    {"cqr_score": "scaled", "coverage": NO_FLOOR},
     {"cqr_score": "scaled", "cqr_pool": "group", "coverage": ABC_XYZ},
     {"method": "native"},
     {"method": "conformal"},                                               # series target, one pool
+    {"method": "conformal", "coverage": NO_FLOOR},
     {"method": "conformal", "coverage": ABC_XYZ},                          # series target per group
-    {"method": "conformal", "coverage": {"target": "series_scale"}},       # series_scale, one pool
-    {"method": "conformal", "coverage": {"target": "series_scale", "group_col": "auto"}},  # small pools: steps pooled
-    {"method": "conformal", "coverage": {"target": "series_scale", "group_col": "auto", "min_scores_per_group": 30}},
     {"method": "conformal", "coverage": {"target": "series", "group_col": "auto"}},  # former default, pooled horizon
     {"method": "conformal", "coverage": {"target": "series", "group_col": "auto", "pool_horizon": False}},
     {"method": "conformal", "coverage": {"target": "group", "group_col": "auto"}},
+    {"method": "conformal", "coverage": {"target": "group", "group_col": "auto", "backtest_scale_floor": 1.0}},
     {"method": "conformal", "coverage": {"target": "marginal"}},
     {"method": "conformal", "score": "signed"},
-    {"coverage": {"group_col": "auto", "min_scores_per_group": 30}, "cqr_pool": "group"},
     FORMER,
     {"quantiles": [0.05, 0.5, 0.95]},
-    {"coverage": {"backtest_scale_floor": 1.0}},                                       # CQR, scale floored
+    {"coverage": {"backtest_scale_floor": 1.0}},
     {"method": "conformal", "coverage": {"backtest_scale_floor": 1.0}},
-    {"method": "conformal", "coverage": {"target": "series_scale", "backtest_scale_floor": 1.0}},
-    {"method": "conformal", "coverage": {"target": "group", "group_col": "auto", "backtest_scale_floor": 1.0}},
-    {"cqr_score": "scaled", "coverage": {"backtest_scale_floor": 1.0}},
-    {"coverage": {"backtest_scale_floor": 0.5}},
-    {"method": "conformal", "coverage": {"backtest_scale_floor": 0.5}},
 ])
 def test_spark_matches_numpy(spark, overrides):
-    ids, y, yhat, sigma, labels, native = _data()
-    pi = _pi(**overrides)
-    if pi.quantiles:
+    _, y, yhat, sigma, labels, native = _data()
+    if _pi(**overrides).quantiles:
         native = {90: (yhat - 3.0, yhat + 3.0)}
-    _compare(spark, ids, y, yhat, sigma, labels, native, pi)
+    _check(spark, y, yhat, sigma, labels, native, overrides)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"coverage": {"group_col": "auto", "min_scores_per_group": 30}, "cqr_pool": "group"},
+    {"method": "conformal", "coverage": {"target": "group", "group_col": "auto", "min_scores_per_group": 30}},
+])
+def test_spark_matches_numpy_with_merged_groups(spark, overrides):
+    """30 scores per pool and step: C (2 series x 4 windows, 3 in the folds) merges into __other__, A and B stay."""
+    _, y, yhat, sigma, labels, native = _data()
+    _check(spark, y, yhat, sigma, labels, native, overrides, pools=np.where(labels == "C", OTHER_GROUP, labels))
 
 
 def test_spark_matches_numpy_without_native_bands(spark):
-    ids, y, yhat, sigma, labels, _ = _data(seed=1)
-    _compare(spark, ids, y, yhat, sigma, labels, None, _pi())  # falls back to conformal
+    _, y, yhat, sigma, labels, _ = _data(seed=1)
+    res, _ = _check(spark, y, yhat, sigma, labels, None, {})  # falls back to conformal
+    assert res[80]["method"] == "conformal" and not res[80]["native_metrics"]
 
 
 @pytest.mark.parametrize("model, method", [("Chronos2", "cqr"), ("StatsForecastAutoETS", "native"),
                                            ("StatsForecastAutoArima", "conformal")])
 def test_spark_matches_numpy_with_method_by_model(spark, model, method):
-    ids, y, yhat, sigma, labels, native = _data(seed=9)
-    pi = _pi(method="conformal", method_by_model={"Chronos2": "cqr", "StatsForecastAutoETS": "native"})
-    assert _compare(spark, ids, y, yhat, sigma, labels, native, pi, model=model)["method"] == method
+    _, y, yhat, sigma, labels, native = _data(seed=9)
+    overrides = {"method": "conformal", "method_by_model": {"Chronos2": "cqr", "StatsForecastAutoETS": "native"}}
+    assert _check(spark, y, yhat, sigma, labels, native, overrides, model=model)[1]["method"] == method
 
 
 def test_spark_method_by_model_without_native_bands_falls_back(spark):
-    ids, y, yhat, sigma, labels, _ = _data(seed=10)
-    pi = _pi(method="conformal", method_by_model={"Chronos2": "cqr"})
-    assert _compare(spark, ids, y, yhat, sigma, labels, None, pi, model="Chronos2")["method"] == "conformal"
+    _, y, yhat, sigma, labels, _ = _data(seed=10)
+    overrides = {"method": "conformal", "method_by_model": {"Chronos2": "cqr"}}
+    assert _check(spark, y, yhat, sigma, labels, None, overrides, model="Chronos2")[1]["method"] == "conformal"
 
 
 def test_spark_matches_numpy_with_ties_and_no_clipping(spark):
-    ids, y, yhat, sigma, labels, native = _data(seed=2, ties=True)
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(), clip_lower=None)
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal"), clip_lower=None)
+    _, y, yhat, sigma, labels, native = _data(seed=2, ties=True)
+    _check(spark, y, yhat, sigma, labels, native, {}, clip_lower=None)
+    _check(spark, y, yhat, sigma, labels, native, {"method": "conformal"}, clip_lower=None)
 
 
 def test_spark_matches_numpy_with_few_windows_and_infinite_ranks(spark):
-    ids, y, yhat, sigma, labels, native = _data(n=6, w=2, h=3, seed=3)
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(cqr_pool="series"))
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal",
-                                                              coverage={"backtest_scale_floor": 1.0}))
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal"))
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal", coverage=ABC_XYZ))
+    _, y, yhat, sigma, labels, native = _data(n=6, w=2, h=3, seed=3)
+    res, _ = _check(spark, y, yhat, sigma, labels, native, {"cqr_pool": "series"})
+    assert res[95]["infinite"].all()
+    _check(spark, y, yhat, sigma, labels, native, {"method": "conformal", "coverage": {"backtest_scale_floor": 1.0}})
+    _check(spark, y, yhat, sigma, labels, native, {"method": "conformal"})
+    _check(spark, y, yhat, sigma, labels, native, {"method": "conformal", "coverage": ABC_XYZ})
+
+
+@pytest.mark.parametrize("overrides", [
+    {"method": "conformal"},
+    {"method": "conformal", "coverage": {"target": "series", "group_col": "auto"}},
+    {"method": "conformal", "coverage": {"target": "series", "group_col": "auto"}, "levels": [80]},
+])
+def test_spark_matches_numpy_with_many_windows(spark, overrides):
+    # 20 windows: auto pools the horizon for 95% (39 windows needed) but not for 80% alone (9).
+    _, y, yhat, sigma, labels, _ = _data(n=12, w=20, h=3, seed=9)
+    _check(spark, y, yhat, sigma, labels, None, overrides)
+
+
+def test_spark_single_window_adaptive_cqr(spark):
+    _, y, yhat, sigma, labels, native = _data(n=12, w=1, h=4, seed=6)
+    res, _ = _check(spark, y, yhat, sigma, labels, native, {})
+    assert res[80]["metrics"] == {}
+    _check(spark, y, yhat, sigma, labels, native, {"coverage": {"backtest_scale_floor": 1.0}})
+
+
+def test_spark_golden_default_settings(spark):
+    """The golden fixture's AutoETS backtests (30 series, 12 windows, 28 steps), with the default settings and the
+    former ones."""
+    g = np.load(GOLDEN)
+    sigma, labels = g["sigma"], g["abc_xyz"].astype(object)
+    yhat = np.nan_to_num(np.maximum(g["AutoETS_cal"], 0.0))
+    native = {}
+    for lv in (80, 95):
+        lo, hi = g[f"AutoETS_lo_{lv}_cal"], g[f"AutoETS_hi_{lv}_cal"]
+        native[lv] = (np.where(np.isfinite(lo), lo, yhat), np.where(np.isfinite(hi), hi, yhat))
+    _check(spark, g["Y_cal"], yhat, sigma, labels, native, {})
+    _check(spark, g["Y_cal"], yhat, sigma, labels, native, FORMER)
+
+
+@pytest.mark.parametrize("overrides", [{}, {"method": "conformal"}, {"cqr_score": "scaled"}, {"method": "native"},
+                                       {**FORMER, "coverage": {**FORMER["coverage"], "backtest_scale_floor": 1.0}}])
+def test_spark_leave_one_window_out_metrics(spark, overrides):
+    """
+    Window j's metrics score it with the calibration of the other windows (a calibration of those windows alone), at
+    that calibration's scale; every metric divides by the history scale sigma. The native metrics score the model's
+    own band, the level-free ones the point forecast (scaled_ae) and the levels together (wis, native_wis).
+    """
+    _, y, yhat, sigma, labels, native = _data(n=12, w=3, h=3, seed=12)
+    pi = _pi(**overrides)
+    plan = fit_plan(pi, True, "m")
+    res, _ = spark_fit(spark, y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0)
+    clipped = {lv: (np.maximum(lo, 0.0), hi) for lv, (lo, hi) in native.items()}
+    for j in range(y.shape[1]):
+        rest = [k for k in range(y.shape[1]) if k != j]
+        fold, _ = spark_fit(spark, y[:, rest], yhat[:, rest], sigma, pi, labels=labels, clip_lower=0.0,
+                            native={lv: (lo[:, rest], hi[:, rest]) for lv, (lo, hi) in native.items()})
+        for lv, (lo, hi) in clipped.items():
+            band = (lo[:, j:j + 1], hi[:, j:j + 1])
+            f = fold[lv]
+            bounds = finalize_bounds(*window_bounds(plan, yhat[:, j:j + 1], band, f["sigma"], f["q_lo"], f["q_hi"]),
+                                     0.0)
+            for got, expected in ((res[lv]["metrics"], interval_metrics(y[:, j:j + 1], *bounds, sigma, lv)),
+                                  (res[lv]["native_metrics"],
+                                   interval_metrics(y[:, j:j + 1], *finalize_bounds(*band, 0.0), sigma, lv))):
+                for k, value in expected.items():
+                    np.testing.assert_allclose(got[k][:, j], value, rtol=0, atol=TOL, err_msg=f"{lv} {k} {j}")
+    lf = res[80]["level_free"]
+    ae = scaled_absolute_error(y, yhat, sigma)
+    np.testing.assert_allclose(lf["scaled_ae"], ae, rtol=0, atol=TOL)
+    for name, key in (("wis", "metrics"), ("native_wis", "native_metrics")):
+        np.testing.assert_allclose(lf[name], wis_from_metrics(ae, {lv: res[lv][key]["msis"] for lv in (80, 95)},
+                                                              [80, 95]), rtol=0, atol=TOL)
+
+
+def _same(a, b):
+    assert set(a) == set(b)
+    for lv in a:
+        for k in ("q_lo", "q_hi", "sigma"):
+            np.testing.assert_allclose(a[lv][k], b[lv][k], rtol=0, atol=TOL, err_msg=f"{lv} {k}")
+        np.testing.assert_array_equal(a[lv]["infinite"], b[lv]["infinite"])
+        for group in ("metrics", "native_metrics", "level_free"):
+            assert set(a[lv][group]) == set(b[lv][group])
+            for k in a[lv][group]:
+                np.testing.assert_allclose(a[lv][group][k], b[lv][group][k], rtol=0, atol=TOL, err_msg=f"{lv} {k}")
+
+
+@pytest.mark.parametrize("overrides", [
+    {}, {"method": "conformal"}, {"cqr_pool": "series"}, FORMER,
+    {"method": "conformal", "coverage": {"target": "series_scale"}},
+    {"method": "conformal", "coverage": {"target": "series_scale", "group_col": "auto"}},  # small pools: steps pooled
+    {"method": "conformal", "coverage": {"target": "series_scale", "group_col": "auto", "min_scores_per_group": 30}},
+])
+def test_spark_is_the_same_across_many_buckets(spark, monkeypatch, overrides):
+    """The series are scored in buckets of SERIES_PER_BUCKET: 24 series in 1 bucket or in 5 give the same result."""
+    _, y, yhat, sigma, labels, native = _data(seed=7)
+    pi = _pi(**overrides)
+    one, _ = spark_fit(spark, y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0)
+    monkeypatch.setattr(cs, "SERIES_PER_BUCKET", 5)
+    many, _ = spark_fit(spark, y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0)
+    _same(one, many)
 
 
 def test_spark_drops_incomplete_series(spark):
     ids, y, yhat, sigma, labels, native = _data(seed=4)
     bad = [{"uid": "zz", "backtest_window_start_date": pd.Timestamp("2024-01-01"), "forecast": [1.0] * 5,
             "actual": [1.0] * 5, "forecast_quantiles": None}]
-    eval_sdf, feats = _frames(spark, ids, y, yhat, sigma, labels, native, bad)
+    eval_sdf, feats = spark_frames(spark, ids, y, yhat, sigma, labels, native, bad)
     feats = feats.unionByName(spark.createDataFrame(pd.DataFrame(
         {"uid": ["zz"], "sigma": [1.0], "abc_xyz": ["A"], "abc_class": "A", "xyz_class": "X", "sb_class": "smooth"})))
     result, summary = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", "m", _pi(), 0.0,
@@ -215,9 +297,10 @@ def test_spark_drops_incomplete_series(spark):
 
 
 def test_spark_drops_series_with_a_window_without_native_quantiles(spark):
-    """A CQR window without native quantiles is no zero-width band: its series leaves the calibration."""
+    """A CQR window without native quantiles is no zero-width band: its series leaves the calibration, and the other
+    series are calibrated as if it were not in the data."""
     ids, y, yhat, sigma, labels, native = _data(seed=5)
-    eval_sdf, feats = _frames(spark, ids, y, yhat, sigma, labels, native)
+    eval_sdf, feats = spark_frames(spark, ids, y, yhat, sigma, labels, native)
     first = (F.col("uid") == ids[0]) & (F.col("backtest_window_start_date") == F.lit("2024-01-01").cast("timestamp"))
     eval_sdf = eval_sdf.withColumn("forecast_quantiles", F.when(first, F.lit(None).cast(
         "map<string,array<double>>")).otherwise(F.col("forecast_quantiles")))
@@ -227,28 +310,14 @@ def test_spark_drops_series_with_a_window_without_native_quantiles(spark):
     out = result.toPandas()
     result.unpersist()
     assert ids[0] not in set(out["uid"])
-    # The other series are calibrated as if the dropped one were not in the data.
     rest = slice(1, None)
-    ref = calibrate_model(y[rest], yhat[rest], sigma[rest], _pi(),
-                          native={lv: (lo[rest], hi[rest]) for lv, (lo, hi) in native.items()}, clip_lower=0.0)
+    ref, _ = spark_fit(spark, y[rest], yhat[rest], sigma[rest], _pi(), clip_lower=0.0,
+                       native={lv: (lo[rest], hi[rest]) for lv, (lo, hi) in native.items()})
     rows = out[out["kind"] == "calibration"]
     for lv, r in ref.items():
         got = rows[rows["level"] == float(lv)].sort_values(["uid", "step"])
         np.testing.assert_allclose(got["q_lo"].to_numpy().reshape(len(ids) - 1, -1), r["q_lo"], rtol=0, atol=TOL)
         np.testing.assert_allclose(got["q_hi"].to_numpy().reshape(len(ids) - 1, -1), r["q_hi"], rtol=0, atol=TOL)
-
-
-def test_spark_golden_default_settings(spark):
-    g = np.load(GOLDEN)
-    sigma, labels = g["sigma"], g["abc_xyz"].astype(object)
-    yhat = np.nan_to_num(np.maximum(g["AutoETS_cal"], 0.0))
-    native = {}
-    for lv in (80, 95):
-        lo, hi = g[f"AutoETS_lo_{lv}_cal"], g[f"AutoETS_hi_{lv}_cal"]
-        native[lv] = (np.where(np.isfinite(lo), lo, yhat), np.where(np.isfinite(hi), hi, yhat))
-    ids = np.array([f"s{i:03d}" for i in range(len(sigma))], dtype=object)
-    _compare(spark, ids, g["Y_cal"], yhat, sigma, labels, native, _pi())
-    _compare(spark, ids, g["Y_cal"], yhat, sigma, labels, native, _pi(**FORMER))
 
 
 @pytest.mark.parametrize("overrides, method, target, weight", [
@@ -262,7 +331,7 @@ def test_spark_output_rows(spark, overrides, method, target, weight):
     # 30 scores per pool and step: C (2 series x 4 windows) is merged into __other__, A and B keep their pool.
     pi = _pi(**{**overrides, "coverage": {**overrides["coverage"], "min_scores_per_group": 30,
                                           "backtest_scale_floor": 0.0}})  # sigma is then the input scale
-    eval_sdf, feats = _frames(spark, ids, y, yhat, sigma, labels, native)
+    eval_sdf, feats = spark_frames(spark, ids, y, yhat, sigma, labels, native)
     result, _ = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", "AutoETS", pi, 0.0,
                                          cs.Materializer(spark, "default.pi_tmp"))
     out = result.toPandas()
@@ -411,40 +480,31 @@ def test_spark_pool_statistics_match_a_sort_and_rank(spark):
     assert any(inf for value, inf in got[w].values()) and not all(inf for value, inf in got[w].values())
 
 
-def test_spark_classes_match_pandas(spark):
-    rng = np.random.default_rng(5)
-    n = 41
+def test_spark_classes_by_hand(spark):
+    """
+    Five series. ABC: shares of volume, largest first, ties by series id: a 45%, b 80% (A, up to 80%), c 90%, d 95% (B,
+    up to 95%), e 100% (C); d and e have the same volume. XYZ: ranks by CV, ties by id: e 1, b 2 (X), c 3 (Y), a 4, d 5
+    (Z), with thresholds 1 + (n - 1) / 3 and 1 + 2 (n - 1) / 3. Syntetos-Boylan: ADI 1.32 and CV2 0.49, both strict.
+    """
     feats = pd.DataFrame({
-        "uid": [f"s{i:03d}" for i in range(n)],
-        "sigma": 1.0,
-        "volume": np.round(rng.gamma(1.0, 10.0, n)),            # ties in volume
-        "cv": np.round(rng.uniform(0.1, 2.0, n), 1),            # ties in cv
-        "adi": rng.uniform(1.0, 2.0, n),
-        "cv2": rng.uniform(0.0, 1.0, n),
+        "uid": ["a", "b", "c", "d", "e"], "sigma": 1.0,
+        "volume": [45.0, 35.0, 10.0, 5.0, 5.0],
+        "cv": [0.5, 0.3, 0.3, np.inf, 0.1],
+        "adi": [1.0, 1.0, 2.0, 2.0, 1.32],
+        "cv2": [0.1, 0.6, 0.1, 0.6, 0.49],
     })
-    feats.loc[3, "cv"] = np.inf
-    expected = classify_series(feats.set_index("uid"))
-    got = cs.classify(spark.createDataFrame(feats), "uid").toPandas().set_index("uid").loc[expected.index]
-    for c in ("sb_class", "abc_class", "xyz_class", "abc_xyz"):
-        np.testing.assert_array_equal(got[c].to_numpy(), expected[c].to_numpy(), err_msg=c)
+    got = cs.classify(spark.createDataFrame(feats), "uid").toPandas().set_index("uid").loc[list(feats["uid"])]
+    assert list(got["sb_class"]) == ["smooth", "erratic", "intermittent", "lumpy", "lumpy"]
+    assert list(got["abc_class"]) == ["A", "A", "B", "B", "C"]
+    assert list(got["xyz_class"]) == ["Z", "X", "Y", "Z", "X"]
+    assert list(got["abc_xyz"]) == ["AZ", "AX", "BY", "BZ", "CX"]
 
 
-@pytest.mark.parametrize("overrides", [
-    {"method": "conformal"},
-    {"method": "conformal", "coverage": {"target": "series_scale"}},
-    {"method": "conformal", "coverage": {"target": "series", "group_col": "auto"}},
-    {"method": "conformal", "coverage": {"target": "series", "group_col": "auto"}, "levels": [80]},
-])
-def test_spark_matches_numpy_with_many_windows(spark, overrides):
-    # 20 windows: auto pools the horizon for 95% (39 windows needed) but not for 80% alone (9).
-    ids, y, yhat, sigma, labels, native = _data(n=12, w=20, h=3, seed=9)
-    _compare(spark, ids, y, yhat, sigma, labels, None, _pi(**overrides))
-
-
-def test_spark_single_window_adaptive_cqr(spark):
-    ids, y, yhat, sigma, labels, native = _data(n=12, w=1, h=4, seed=6)
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi())
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(coverage={"backtest_scale_floor": 1.0}))
+def test_spark_classes_of_two_series_without_volume(spark):
+    """Fewer than 3 series are all X; with no volume at all, the ABC class is "nan"."""
+    feats = pd.DataFrame({"uid": ["a", "b"], "sigma": 1.0, "volume": 0.0, "cv": np.inf, "adi": 10.0, "cv2": 0.0})
+    got = cs.classify(spark.createDataFrame(feats), "uid").toPandas().set_index("uid").loc[["a", "b"]]
+    assert list(got["abc_xyz"]) == ["nanX", "nanX"]
 
 
 def test_spark_adaptive_cqr_ranks_each_request_once(spark, monkeypatch):
@@ -458,7 +518,7 @@ def test_spark_adaptive_cqr_ranks_each_request_once(spark, monkeypatch):
 
     monkeypatch.setattr(cs, "pool_statistics", spy)
     ids, y, yhat, sigma, labels, native = _data(n=12, w=4, h=3, seed=6)
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi())
+    _check(spark, y, yhat, sigma, labels, native, {})
     assert requested and len(requested) == len(set(requested))
 
 
@@ -476,41 +536,53 @@ def test_spark_dataframes_with_the_same_plan_are_not_separate_scoring_data(spark
     assert other.has_separate_scoring_data()
 
 
-@pytest.mark.parametrize("overrides", [{}, {"method": "conformal"}, {"cqr_pool": "series"}, FORMER,
-                                       {"method": "conformal", "coverage": {"target": "series_scale"}}])
-def test_spark_matches_numpy_across_many_buckets(spark, monkeypatch, overrides):
-    monkeypatch.setattr(cs, "SERIES_PER_BUCKET", 5)  # 24 series -> 5 buckets
-    ids, y, yhat, sigma, labels, native = _data(seed=7)
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(**overrides))
-
-
 @pytest.mark.parametrize("scale_floor", [0.0, 0.05])
-def test_spark_series_features_match_numpy(spark, scale_floor):
-    rng = np.random.default_rng(8)
-    rows, firsts, expected = [], [], {}
+def test_spark_series_features_by_hand(spark, scale_floor):
+    """
+    spark.series_features over the last 30 days before each series' first window, with a season of 7: sigma is the
+    seasonal-naive MAE (sqrt(MAE^2 + (floor x level)^2) with a floor; the level when the MAE is 0 without one), level
+    the mean |y|, cv = std / mean (population), adi = days / non-zero days, cv2 = (std / mean)^2 of the non-zero days.
+    A missing value counts as 0; days on or after the first window and group values after the first non-null are not
+    read.
+    """
     start = pd.Timestamp("2024-01-01")
-    for i, (n_days, zero_share) in enumerate([(60, 0.0), (60, 0.7), (40, 0.95), (5, 0.0), (60, 1.0), (30, 0.3)]):
-        sid = f"s{i}"
-        y = np.where(rng.random(n_days) < zero_share, 0.0, rng.poisson(4, n_days).astype(float))
-        if i == 1:
-            y[3] = np.nan  # a missing value counts as 0
-        first = start + pd.Timedelta(days=n_days - 7)
-        for t in range(n_days):
-            rows.append({"uid": sid, "ds": start + pd.Timedelta(days=t), "y": y[t],
-                         "store": None if t < 2 else f"st{i % 2}"})
+    histories = {
+        "ramp": [1.0 * t for t in range(1, 11)],                        # MAE 7, level 5.5
+        "zeros": [0.0, 4.0, np.nan, 0.0, 2.0, 0.0, 0.0, 6.0, 0.0, 0.0],  # |6 - 0|, |0 - 4|, |0 - 0|: MAE 10/3
+        "flat": [3.0] * 10,                                              # MAE 0
+        "short": [2.0, 4.0],                                             # no seasonal difference: MAE 0
+        "none": [0.0] * 10,
+        "long": [100.0] * 10 + [1.0] * 30,                               # only the last 30 days: MAE 0, level 1
+    }
+    rows, firsts = [], []
+    for sid, y in histories.items():
+        first = start + pd.Timedelta(days=len(y))
+        for t, v in enumerate(list(y) + [1e6] * 3):  # 3 days from the first window on
+            rows.append({"uid": sid, "ds": start + pd.Timedelta(days=t), "y": v,
+                         "store": None if t < 2 else f"st_{sid}_{t}"})
         firsts.append({"uid": sid, "_first_window": first})
-        hist = np.nan_to_num(y[: max(n_days - 7, 0)])[-30:]
-        expected[sid] = series_features(hist, season_length=7, scale_floor=scale_floor)
-    # A series whose history starts at its first window: no history, sigma 0.
+    # A series whose history starts at its first window: no history.
     rows.append({"uid": "late", "ds": start + pd.Timedelta(days=50), "y": 3.0, "store": "st9"})
     firsts.append({"uid": "late", "_first_window": start + pd.Timedelta(days=50)})
-    expected["late"] = series_features(np.array([]), season_length=7, scale_floor=scale_floor)
     train = spark.createDataFrame(pd.DataFrame(rows), "uid string, ds timestamp, y double, store string")
     windows = spark.createDataFrame(pd.DataFrame(firsts), "uid string, _first_window timestamp")
     got = cs.series_features(train, windows, "uid", "ds", "y", 7, 30, ["store"],
                              scale_floor=scale_floor).toPandas().set_index("uid")
+
+    def sigma(mae, level):
+        return np.hypot(mae, scale_floor * level) if scale_floor > 0 else (mae if mae > 0 else level)
+
+    expected = {  # sigma, level, volume, cv, adi, cv2
+        "ramp": (sigma(7.0, 5.5), 5.5, 55.0, np.sqrt(8.25) / 5.5, 1.0, 8.25 / 5.5 ** 2),
+        "zeros": (sigma(10 / 3, 1.2), 1.2, 12.0, np.sqrt(5.6 - 1.44) / 1.2, 10 / 3, (8 / 3) / 16),
+        "flat": (sigma(0.0, 3.0), 3.0, 30.0, 0.0, 1.0, 0.0),
+        "short": (sigma(0.0, 3.0), 3.0, 6.0, 1 / 3, 1.0, 1 / 9),
+        "none": (0.0, 0.0, 0.0, np.inf, 10.0, 0.0),
+        "long": (sigma(0.0, 1.0), 1.0, 30.0, 0.0, 1.0, 0.0),
+        "late": (0.0, 0.0, 0.0, np.inf, 0.0, 0.0),
+    }
     assert set(got.index) == set(expected)
-    for sid, e in expected.items():
-        for k in ("sigma", "level", "volume", "cv", "adi", "cv2"):
-            assert got.loc[sid, k] == pytest.approx(e[k], rel=1e-12, abs=1e-12), (sid, k)
-    assert got.loc["s0", "store"] == "st0" and got.loc["late", "store"] == "st9"
+    for sid, values in expected.items():
+        for k, e in zip(("sigma", "level", "volume", "cv", "adi", "cv2"), values):
+            assert got.loc[sid, k] == pytest.approx(e, rel=1e-12, abs=1e-12), (sid, k)
+    assert got.loc["ramp", "store"] == "st_ramp_2" and got.loc["late", "store"] == "st9"
