@@ -264,6 +264,88 @@ backtest windows (suggest Step 1b option (b) or (c) of Skill 4); a few points of
 Report coverage per group (`pool_key` of the calibration table) only if the calibration pooled by group
 (`pool="group"`).
 
+### Step 2d: Compare one pool with ABC x XYZ (only if Skill 4 ran the comparison)
+
+Skill 4 Step 3f can calibrate the same forecasts twice: with one pool (`{use_case}_*` tables) and with ABC x XYZ pools
+(`{use_case}_abcxyz_*` tables). If `{use_case}_abcxyz_evaluation_output_interval_metrics` does not exist, skip this
+step. Check that both calibrated the same forecast run of each model (`run_id`), as in Step 2c.
+
+**Mean coverage at each level and mean WIS, per pooling and model** (each model's latest calibration):
+
+```sql
+WITH m AS (
+  SELECT 'marginal' AS pooling, model, unique_id, metric_name, metric_value, run_id, calibration_date
+  FROM {catalog}.{schema}.{use_case}_evaluation_output_interval_metrics
+  UNION ALL
+  SELECT 'abc_xyz' AS pooling, model, unique_id, metric_name, metric_value, run_id, calibration_date
+  FROM {catalog}.{schema}.{use_case}_abcxyz_evaluation_output_interval_metrics),
+latest AS (
+  SELECT pooling, model, run_id, calibration_date FROM (
+    SELECT pooling, model, run_id, calibration_date,
+           ROW_NUMBER() OVER (PARTITION BY pooling, model ORDER BY calibration_date DESC) AS rn
+    FROM (SELECT DISTINCT pooling, model, run_id, calibration_date FROM m))
+  WHERE rn = 1)
+SELECT m.pooling, m.model, m.metric_name, ROUND(AVG(m.metric_value), 4) AS value
+FROM m JOIN latest AS l USING (pooling, model, run_id, calibration_date)
+WHERE m.metric_name RLIKE '^coverage_|^wis$'
+GROUP BY m.pooling, m.model, m.metric_name
+ORDER BY m.model, m.metric_name, m.pooling
+```
+
+**The worst ABC x XYZ group of each pooling.** Both poolings are scored on the same groups: the ABC x XYZ class of each
+series (`pool_key` of the `abcxyz` calibration; `__other__` holds the merged small classes). Only groups of 30 series or
+more count:
+
+```sql
+WITH m AS (
+  SELECT 'marginal' AS pooling, model, unique_id, metric_name, metric_value, run_id, calibration_date
+  FROM {catalog}.{schema}.{use_case}_evaluation_output_interval_metrics
+  UNION ALL
+  SELECT 'abc_xyz' AS pooling, model, unique_id, metric_name, metric_value, run_id, calibration_date
+  FROM {catalog}.{schema}.{use_case}_abcxyz_evaluation_output_interval_metrics),
+latest AS (
+  SELECT pooling, model, run_id, calibration_date FROM (
+    SELECT pooling, model, run_id, calibration_date,
+           ROW_NUMBER() OVER (PARTITION BY pooling, model ORDER BY calibration_date DESC) AS rn
+    FROM (SELECT DISTINCT pooling, model, run_id, calibration_date FROM m))
+  WHERE rn = 1),
+classes AS (
+  SELECT DISTINCT model, unique_id, pool_key
+  FROM {catalog}.{schema}.{use_case}_abcxyz_evaluation_output_calibration),
+by_group AS (
+  SELECT m.pooling, m.model, m.metric_name, c.pool_key,
+         AVG(m.metric_value) AS coverage, COUNT(DISTINCT m.unique_id) AS series
+  FROM m JOIN latest AS l USING (pooling, model, run_id, calibration_date)
+  JOIN classes AS c ON m.model = c.model AND m.unique_id = c.unique_id
+  WHERE m.metric_name RLIKE '^coverage_'
+  GROUP BY m.pooling, m.model, m.metric_name, c.pool_key
+  HAVING COUNT(DISTINCT m.unique_id) >= 30)
+SELECT pooling, model, metric_name,
+       ROUND(MIN(coverage), 4) AS worst_group_coverage, MIN_BY(pool_key, coverage) AS worst_group
+FROM by_group
+GROUP BY pooling, model, metric_name
+ORDER BY model, metric_name, pooling
+```
+
+**Recommend one pooling.** Average the coverage of each level and the WIS over the models. A pooling is acceptable when
+its mean coverage is within 2 points of every level (e.g. 0.78-0.82 at 80%). Recommend the acceptable pooling with the
+lower mean WIS; if neither is acceptable, keep one pool (`marginal`). Show the per-model numbers and the worst groups
+next to the recommendation. Then ask the user which to keep:
+
+```
+AskUserQuestion:
+  "Calibrated intervals, one pool vs ABC x XYZ pools (mean over the models):
+   • Coverage {levels}: {marginal_coverage} vs {abcxyz_coverage}
+   • WIS: {marginal_wis} vs {abcxyz_wis}
+   • Worst ABC x XYZ class: {marginal_worst} vs {abcxyz_worst}
+   I recommend {recommended}, because {reason}.
+   (a) Keep one pool
+   (b) Keep ABC x XYZ"
+```
+
+With (b), Step 3b reads the calibrated intervals from `{use_case}_abcxyz_scoring_output_intervals`, and future runs of the
+calibration job can use `pool="group", group_col="auto"` directly (Skill 4 Step 3f).
+
 ### Step 3: Best model selection per series (forecastable)
 
 Select the best-performing model for each forecastable time series based on the primary metric:
@@ -441,7 +523,8 @@ GROUP BY forecast_source
 ### Step 3b: Keep the intervals of the best models (only if prediction intervals were enabled)
 
 **With calibrated intervals (Step 2c ran),** keep the calibrated intervals of the selected model for each series, from
-`{use_case}_scoring_output_intervals` (each model's latest calibration of the selected run). Every model has them,
+`{use_case}_scoring_output_intervals` (each model's latest calibration of the selected run; read
+`{use_case}_abcxyz_scoring_output_intervals` instead if Step 2d kept ABC x XYZ). Every model has them,
 including models without prediction intervals. Select the interval columns of Skill 4's `output_format` (`y_quantiles`
 by default, and/or `y_lo_<L>` / `y_hi_<L>`):
 
