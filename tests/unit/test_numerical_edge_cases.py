@@ -22,13 +22,44 @@ from mmf_sa.intervals.calibration_scoring import (
 )
 from mmf_sa.intervals.conformal import finalize_bounds, fold_scales, interval_metrics, residual_bounds
 
-from .calibration_reference import calibrate_model, series_features
+from .calibration_reference import spark_fit
+
+SPARK = None
 
 N, W, H = 60, 3, 7
 
 
 def _pi(**overrides):
     return resolve_prediction_intervals_conf(overrides)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _spark(spark_session):
+    global SPARK
+    spark_session.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+    spark_session.conf.set("spark.sql.shuffle.partitions", "4")
+    SPARK = spark_session
+    yield
+    SPARK = None
+
+
+def fit(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lower=None):
+    """calibrate_model_spark on backtest cubes (N, W, H): its results by level (spark_fit)."""
+    return spark_fit(SPARK, y, yhat, sigma, pi_conf, labels=labels, native=native, clip_lower=clip_lower)[0]
+
+
+def scales(histories, season_length=7, scale_floor=0.0):
+    """spark.series_features' scale of each history (rows of an array, one value per day), over the whole history."""
+    histories = np.atleast_2d(np.asarray(histories, dtype=float))
+    n, days = histories.shape
+    ids = np.array([f"s{i:05d}" for i in range(n)], dtype=object)
+    start = pd.Timestamp("2024-01-01")
+    train = SPARK.createDataFrame(pd.DataFrame({
+        "uid": np.repeat(ids, days), "ds": np.tile(pd.date_range(start, periods=days), n),
+        "y": histories.ravel()}), "uid string, ds timestamp, y double")
+    first = SPARK.createDataFrame(pd.DataFrame({"uid": ids, "_first_window": start + pd.Timedelta(days=days)}))
+    feats = cs.series_features(train, first, "uid", "ds", "y", season_length, days, scale_floor=scale_floor)
+    return feats.toPandas().set_index("uid").loc[ids, "sigma"].to_numpy(dtype=float)
 
 
 @pytest.fixture(scope="module")
@@ -41,9 +72,9 @@ def backtest():
     return y, yhat, sigma, native
 
 
-def _width(r, sigma):
-    """Mean width of each series' intervals in data units."""
-    return (sigma[:, None] * (r["q_hi"] - r["q_lo"])).mean(axis=1)
+def _width(r):
+    """Mean width of each series' intervals in data units, at the scale the scoring applies (the result's sigma)."""
+    return (r["sigma"][:, None] * (r["q_hi"] - r["q_lo"])).mean(axis=1)
 
 
 # --- The fit ------------------------------------------------------------------------------------------------------
@@ -55,8 +86,8 @@ def test_extreme_magnitudes_give_the_same_fit(backtest, method):
     y, yhat, sigma, native = backtest
     scale, offset = 1e10, 1e12
     big = {lv: (lo * scale + offset, hi * scale + offset) for lv, (lo, hi) in native.items()}
-    ref = calibrate_model(y, yhat, sigma, _pi(method=method), native=native)
-    got = calibrate_model(y * scale + offset, yhat * scale + offset, sigma * scale, _pi(method=method), native=big)
+    ref = fit(y, yhat, sigma, _pi(method=method), native=native)
+    got = fit(y * scale + offset, yhat * scale + offset, sigma * scale, _pi(method=method), native=big)
     for lv in (80, 95):
         np.testing.assert_allclose(got[lv]["q_lo"], ref[lv]["q_lo"], rtol=1e-6, atol=1e-6)
         np.testing.assert_allclose(got[lv]["q_hi"], ref[lv]["q_hi"], rtol=1e-6, atol=1e-6)
@@ -66,7 +97,7 @@ def test_extreme_magnitudes_give_the_same_fit(backtest, method):
 def test_a_perfect_backtest_gives_finite_corrections(backtest, method):
     """All errors zero: zero corrections for conformal, finite ones for CQR (the band is wider than needed)."""
     _, yhat, sigma, native = backtest
-    res = calibrate_model(yhat.copy(), yhat, sigma, _pi(method=method), native=native, clip_lower=0.0)
+    res = fit(yhat.copy(), yhat, sigma, _pi(method=method), native=native, clip_lower=0.0)
     for lv in (80, 95):
         assert np.isfinite(res[lv]["q_lo"]).all() and np.isfinite(res[lv]["q_hi"]).all()
         if method == "conformal":
@@ -77,7 +108,7 @@ def test_a_perfect_backtest_gives_finite_corrections(backtest, method):
 def test_constant_scores_give_that_constant():
     """Every error equal (a constant bias): both tails are the bias, at every step, without a 0/0 in the profile."""
     yhat = np.full((N, W, H), 10.0)
-    res = calibrate_model(yhat + 2.0, yhat, np.ones(N), _pi(method="conformal"))
+    res = fit(yhat + 2.0, yhat, np.ones(N), _pi(method="conformal"))
     for lv in (80, 95):
         np.testing.assert_allclose(res[lv]["q_lo"], 2.0)
         np.testing.assert_allclose(res[lv]["q_hi"], 2.0)
@@ -91,8 +122,8 @@ def test_a_zero_width_native_band_with_the_scaled_score_stays_bounded(backtest):
     zero = {lv: (lo.copy(), hi.copy()) for lv, (lo, hi) in native.items()}
     for lv in zero:
         zero[lv][0][0], zero[lv][1][0] = yhat[0], yhat[0]
-    ref = calibrate_model(y, yhat, sigma, pi, native=native, clip_lower=0.0)
-    got = calibrate_model(y, yhat, sigma, pi, native=zero, clip_lower=0.0)
+    ref = fit(y, yhat, sigma, pi, native=native, clip_lower=0.0)
+    got = fit(y, yhat, sigma, pi, native=zero, clip_lower=0.0)
     for lv in (80, 95):
         assert np.isfinite(got[lv]["q_hi"]).all()
         assert got[lv]["q_hi"].mean() < 2 * ref[lv]["q_hi"].mean()
@@ -102,11 +133,11 @@ def test_one_series_with_a_tiny_scale_does_not_widen_the_others(backtest):
     """One series of 60 with a scale 1e-8 (a near-constant history): its scores are huge, but too few to reach the
     pool's 95% tail; the other series' intervals widen by less than 15%."""
     y, yhat, sigma, _ = backtest
-    ref = calibrate_model(y, yhat, sigma, _pi(method="conformal"))
+    ref = fit(y, yhat, sigma, _pi(method="conformal"))
     tiny = sigma.copy()
     tiny[0] = 1e-8
-    got = calibrate_model(y, yhat, tiny, _pi(method="conformal"))
-    assert _width(got[95], tiny)[1:].mean() < 1.15 * _width(ref[95], sigma)[1:].mean()
+    got = fit(y, yhat, tiny, _pi(method="conformal"))
+    assert _width(got[95])[1:].mean() < 1.15 * _width(ref[95])[1:].mean()
 
 
 def _few_tiny_scales(backtest, method):
@@ -114,10 +145,10 @@ def _few_tiny_scales(backtest, method):
     whose scale is 1e-4 next to 3, at the raw scale (no backtest scale floor)."""
     y, yhat, sigma, native = backtest
     pi = _pi(method=method, coverage={"backtest_scale_floor": 0.0})
-    ref = calibrate_model(y, yhat, sigma, pi, native=native, clip_lower=0.0)
+    ref = fit(y, yhat, sigma, pi, native=native, clip_lower=0.0)
     tiny = sigma.copy()
     tiny[:2] = 1e-4
-    got = calibrate_model(y, yhat, tiny, pi, native=native, clip_lower=0.0)
+    got = fit(y, yhat, tiny, pi, native=native, clip_lower=0.0)
     return ({k: np.abs(ref[95][k][2:]).mean() for k in ("q_lo", "q_hi")},
             {k: np.abs(got[95][k][2:]).mean() for k in ("q_lo", "q_hi")})
 
@@ -149,9 +180,9 @@ def test_the_default_scale_floor_keeps_the_others_conformal_intervals(backtest):
     def floored(s):
         return np.sqrt(s ** 2 + (eps * level) ** 2)
 
-    ref = calibrate_model(y, yhat, floored(sigma), _pi(method="conformal"))[95]
-    got = calibrate_model(y, yhat, floored(raw), _pi(method="conformal"))[95]
-    assert _width(got, floored(raw))[2:].mean() < 1.2 * _width(ref, floored(sigma))[2:].mean()
+    ref = fit(y, yhat, floored(sigma), _pi(method="conformal"))[95]
+    got = fit(y, yhat, floored(raw), _pi(method="conformal"))[95]
+    assert _width(got)[2:].mean() < 1.2 * _width(ref)[2:].mean()
 
 
 def test_fold_scales_leave_the_held_out_window_out():
@@ -173,10 +204,10 @@ def test_leave_one_window_out_metrics_use_the_folds_scale(backtest):
     y4 = np.concatenate([y, y[:, :1] * 1.5], axis=1)  # a 4th window with larger errors
     yhat4 = np.concatenate([yhat, yhat[:, :1]], axis=1)
     pi = _pi(method="conformal", coverage={"backtest_scale_floor": 1.0})
-    res = calibrate_model(y4, yhat4, sigma, pi)[80]
+    res = fit(y4, yhat4, sigma, pi)[80]
     rest = [0, 1, 3]
     scale = np.maximum(sigma, np.abs(y4[:, rest] - yhat4[:, rest]).mean(axis=(1, 2)))
-    fold = calibrate_model(y4[:, rest], yhat4[:, rest], scale, _pi(method="conformal"))[80]
+    fold = fit(y4[:, rest], yhat4[:, rest], scale, _pi(method="conformal"))[80]
     lo, hi = finalize_bounds(*residual_bounds(yhat4[:, 2:3], scale, fold["q_lo"], fold["q_hi"]), None)
     expected = interval_metrics(y4[:, 2:3], lo, hi, sigma, 80)
     for k in expected:
@@ -203,14 +234,24 @@ def _stuck(share, one_off, seed=0, n=400, w=3, h=7, hist=365):
     return y[:, :hist], windows, forecasts, stuck
 
 
+_STUCK_SIGMA = {}
+
+
+def _stuck_sigma(share, one_off):
+    """The default history scale of the simulated series (spark.series_features, floored at 0.03 x level), cached."""
+    if (share, one_off) not in _STUCK_SIGMA:
+        hist = _stuck(share, one_off)[0]
+        _STUCK_SIGMA[(share, one_off)] = scales(hist, 7, resolve_prediction_intervals_conf({}).coverage.scale_floor)
+    return _STUCK_SIGMA[(share, one_off)]
+
+
 def _stuck_scores(share, one_off, floor):
     """Mean 95% width of the other series and coverage of the hold-out window, (others, stuck), with the default
     scale (the history MAE floored at 0.03 x level) and with or without the backtest floor."""
     hist, windows, forecasts, stuck = _stuck(share, one_off)
-    eps = resolve_prediction_intervals_conf({}).coverage.scale_floor
-    sigma = np.array([series_features(row, 7, scale_floor=eps)["sigma"] for row in hist])
+    sigma = _stuck_sigma(share, one_off)
     pi = _pi(method="conformal", coverage={"backtest_scale_floor": floor})
-    r = calibrate_model(windows[:, :3], forecasts[:, :3], sigma, pi)[95]
+    r = fit(windows[:, :3], forecasts[:, :3], sigma, pi)[95]
     lo, hi = finalize_bounds(*residual_bounds(forecasts[:, 3:], r["sigma"], r["q_lo"], r["q_hi"]), 0.0)
     cover = ((windows[:, 3:] >= lo) & (windows[:, 3:] <= hi)).mean(axis=(1, 2))
     width = (hi - lo).mean(axis=(1, 2))
@@ -247,7 +288,7 @@ def test_the_backtest_floor_keeps_the_others_intervals_next_to_stuck_series(shar
     assert width < 1.05 * base and 0.93 < cover < 0.96 and cover_stuck > 0.8
 
 
-# --- The Spark path -----------------------------------------------------------------------------------------------
+# --- Spark sessions --------------------------------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
@@ -260,27 +301,6 @@ def spark(spark_session):
     except Exception as err:  # PySpark 3.4 workers cannot start on Python 3.12
         pytest.skip(f"Spark Python workers unavailable: {type(err).__name__}")
     return spark_session
-
-
-def test_spark_matches_numpy_on_extreme_magnitudes(spark, backtest):
-    """Values around 1e12: the Spark scores (SQL) and order statistics agree with numpy to 1e-9 relative."""
-    from .test_calibration_spark import _frames
-    y, yhat, sigma, native = backtest
-    scale, offset = 1e10, 1e12
-    big = {lv: (lo * scale + offset, hi * scale + offset) for lv, (lo, hi) in native.items()}
-    Y, YH, S = y * scale + offset, yhat * scale + offset, sigma * scale
-    ids = np.array([f"s{i:03d}" for i in range(N)], dtype=object)
-    labels = np.array(["A"] * N, dtype=object)
-    eval_sdf, feats = _frames(spark, ids, Y, YH, S, labels, big)
-    pi = _pi()
-    result, _ = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", "m", pi, None,
-                                         cs.Materializer(spark, "default.pi_tmp"))
-    rows = result.filter("kind = 'calibration'").toPandas()
-    result.unpersist()
-    ref = calibrate_model(Y, YH, S, pi, native=big)
-    for lv in (80, 95):
-        got = rows[rows["level"] == float(lv)].sort_values(["uid", "step"])
-        np.testing.assert_allclose(got["q_hi"].to_numpy().reshape(N, H), ref[lv]["q_hi"], rtol=1e-9, atol=1e-9)
 
 
 # --- Series features from the training data --------------------------------------------------------------------------
@@ -395,17 +415,18 @@ def test_a_non_finite_native_bound_gets_null_bounds():
     ([8.0, 12.0] * 15, 1, 0.1, np.sqrt(17.0)),    # MAE 4, level 10: sqrt(4^2 + (0.1 x 10)^2)
 ])
 def test_scale_floor_by_hand(y, season, floor, expected):
-    """sigma = sqrt(MAE^2 + (floor x level)^2) above 0; the MAE, or the level when it is 0, at 0."""
-    assert series_features(np.array(y), season_length=season, scale_floor=floor)["sigma"] == pytest.approx(expected)
+    """spark.series_features: sigma = sqrt(MAE^2 + (floor x level)^2) above 0; the MAE, or the level when it is 0, at
+    0."""
+    assert scales(y, season, floor)[0] == pytest.approx(expected)
 
 
 def test_scale_floor_leaves_ordinary_scales_almost_unchanged():
     """A history whose MAE is 10 times the floor x level: sigma changes by 0.5%."""
     rng = np.random.default_rng(3)
     y = 100 + rng.normal(0, 10, 365)
-    raw = series_features(y, season_length=7)["sigma"]
+    raw = scales(y)[0]
     floor = raw / (10 * np.mean(np.abs(y)))
-    assert series_features(y, season_length=7, scale_floor=floor)["sigma"] == pytest.approx(raw * np.sqrt(1.01))
+    assert scales(y, 7, floor)[0] == pytest.approx(raw * np.sqrt(1.01))
 
 
 def test_scale_floor_setting():
@@ -421,5 +442,4 @@ def test_a_series_feature_of_a_near_constant_history_is_tiny_but_positive():
     """A history of 5 plus float noise: its seasonal-naive scale is 1e-8, far below the mean |y|; calibration_features
     keeps it, which is how a tiny scale reaches the pool (see the xfail above)."""
     y = 5.0 + 1e-9 * np.arange(60)
-    f = series_features(y, season_length=7)
-    assert 0 < f["sigma"] < 1e-7 * np.mean(np.abs(y))
+    assert 0 < scales(y)[0] < 1e-7 * np.mean(np.abs(y))
