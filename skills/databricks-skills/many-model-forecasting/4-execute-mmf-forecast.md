@@ -104,6 +104,17 @@ FROM {catalog}.{schema}.{use_case}_pipeline_config
 WHERE use_case = '{use_case}'
 ```
 
+For the calibrated prediction intervals (Step 3f), also read the kind of target and the share of intermittent series
+that Skill 2 stored. Configs written before these columns existed, or a missing config (Skill 2 skipped), do not have
+them: then take `{target_kind}` from the conversation (Skill 1 Step 0b), or ask for it as there, and treat the share as
+unknown.
+
+```sql
+SELECT target_kind, share_intermittent_or_lumpy, share_negative, target_in_0_1, target_integer
+FROM {catalog}.{schema}.{use_case}_pipeline_config
+WHERE use_case = '{use_case}'
+```
+
 Based on the strategy, determine which training table to use for the **main pipeline**:
 
 | Strategy | Main pipeline train table | Non-forecastable handling |
@@ -624,11 +635,52 @@ it needs no model library and no GPU.
 | `{calibration_levels}` | Python list of the Step 1d levels, e.g. `[80, 95]` |
 | `{output_format}` | `quantile_map`, `lo_hi` or `both`, as in `{prediction_intervals}` (default `quantile_map`) |
 | `{calibrate_non_forecastable}` | `True` if `separate_job` and the Step 3e notebooks have prediction intervals, else `False` |
-| `{pool}` | `marginal` (default): all series in one pool. The CQR corrections are pooled with no per-series shrinkage; the conformal intervals shrink each series' tails toward the pool. `group` if the target is intermittent demand (sales, spare parts, orders: many series intermittent or lumpy in Skill 2) and the user agrees, with `{group_col}` = `"auto"`; or if the user asks to pool by a column of the training data |
-| `{group_col}` | `None` (default), or with `{pool}` = `group` the column name as a string literal (e.g. `"category"`), or `"auto"` for MMF's ABC x XYZ classes. Tell the user that ABC x XYZ helped on intermittent demand (M5, Car Parts, Online Retail), changed little on smooth volumes, and lost coverage on rates and prices: never use it for targets that are not volumes |
+| `{pool}` | `marginal` (default): all series in one pool. The CQR corrections are pooled with no per-series shrinkage; the conformal intervals shrink each series' tails toward the pool. `group`: per `{group_col}`. Choose it with the rule below, not from judgment |
+| `{group_col}` | `None` (default), or with `{pool}` = `group` the column name as a string literal (e.g. `"category"`), or `"auto"` for MMF's ABC x XYZ classes |
+| `{compare_abc_xyz}` | `False` (default), or `True` for the optional comparison run below |
+
+**Choosing `{pool}`.** ABC x XYZ (`{pool}` = `group`, `{group_col}` = `"auto"`) pools series by their share of the
+volume (A, B, C) and by thirds of their coefficient of variation (X, Y, Z). It is made for volumes. In
+`tests/validation/POOLING_VALIDATION.md` it helped on intermittent demand (M5, Car Parts, Online Retail), changed little
+on smooth volumes, and lost coverage on rates and prices. Use `{target_kind}` and the share of series whose Syntetos-Boylan
+class is `intermittent` or `lumpy` (`share_intermittent_or_lumpy`, Step 0a):
+
+| `{target_kind}` | Intermittent or lumpy series | `{pool}` | What to tell the user |
+|---|---|---|---|
+| `rate`, `price` or `other` | any | `marginal` | Do not offer ABC x XYZ. If the user asks for it, use the STOP gate below |
+| `volume` | 30% of the series or more | Offer `group` with `{group_col}` = `"auto"`, and keep `marginal` unless the user agrees | ABC x XYZ helped on intermittent demand: it lowered the coverage gap of the worst-covered series and the interval score, mostly for models without native intervals |
+| `volume` | under 30%, or unknown (Skill 2 skipped) | `marginal` | ABC x XYZ changed little on smooth volumes. Offer the comparison run below |
+
+A pool by a column of the training data (`{group_col}` = `"category"`, ...) stays available when the user asks for it.
+
+#### ⛔ STOP GATE — Step 3f: ABC x XYZ on a target that is not a volume
+
+Fires only when `{target_kind}` is `rate`, `price` or `other` and the user asks for ABC x XYZ (conditional gate `4.3f`).
+
+**Do NOT set `{pool}` = `group` with `{group_col}` = `"auto"` until the user confirms explicitly.**
+
+```
+AskUserQuestion:
+  "ABC x XYZ pools are made for volumes, and the target is a {target_kind}.
+   On the rates and prices of the pooling study (tests/validation/POOLING_VALIDATION.md):
+   • Traffic occupancy: -3 to -10 points of coverage at 3 windows, WIS up to +5.6%
+     (-0.5 to -5 points at 6 windows)
+   • EPF electricity prices: -1 to -4 points of coverage, SeasonalNaive WIS up to +6.9%
+   For these targets the classes are arbitrary: the pools become small and mixed, and the
+   series whose mean is 0 or less all fall into class Z.
+
+   (a) Keep one pool (pool='marginal') — recommended
+   (b) Use ABC x XYZ anyway"
+```
+
+**Comparison run (optional).** Only for `{target_kind}` = `volume` with under 30% intermittent or lumpy series (or an
+unknown share), and only if the user agrees. Set `{compare_abc_xyz}` = `True`: the calibration notebook then also
+calibrates the same forecasts with ABC x XYZ pools, into `{use_case}_abcxyz_evaluation_output_calibration`,
+`{use_case}_abcxyz_evaluation_output_interval_metrics` and `{use_case}_abcxyz_scoring_output_intervals`. The models are
+not run again; it adds one calibration to the same job task. Skill 5 Step 2c compares the two and recommends one.
 
 The notebook passes `{calibration_levels}`, `{output_format}`, `{pool}` and `{group_col}` in the `settings` dict of the
-call: `settings = {"levels": ..., "output_format": ..., "pool": ..., "group_col": ...}`. Keep those four keys, with the
+call (and, with `{compare_abc_xyz}`, a second call with `"pool": "group", "group_col": "auto"`): `settings = {"levels": ..., "output_format": ..., "pool": ..., "group_col": ...}`. Keep those four keys, with the
 values filled in, when you edit the generated notebook.
 
 Use the template from:
@@ -1274,7 +1326,8 @@ forecast jobs (including the non-forecastable ones), so that their job IDs are k
 
 **Job 6: Calibration.** One task running the Step 3f notebook on a classic CPU cluster. Size it like the local job
 (`{cpu_node_type}`, `{cpu_workers}` from Skill 3; single-node settings if 0 workers, as in the note after Job 1); the
-driver must be on-demand (`{cpu_availability_attributes}`):
+driver must be on-demand (`{cpu_availability_attributes}`). With `{compare_abc_xyz}`, the same task runs the second
+calibration too, so it takes about twice as long:
 
 ```json
 {
