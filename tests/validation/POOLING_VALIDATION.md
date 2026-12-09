@@ -567,3 +567,60 @@ against the default. Run 1046706684486682, seed 7, 3 and 6 windows, with `reuse=
   ε = 0.01 and ×1.11 with ε = 0.03, where one such series alone gives ×1.09.
 - **Decision**: `coverage.scale_floor` defaults to **0.03**, the smallest value that removes the blow-up; it costs at
   most 0.23% of WIS on smooth datasets and lowers it where series have small scales. 0 restores the former scale.
+
+## Backtest scale floor: each series' scale floored at its backtest MAE
+
+Review: the 0.03 level floor bounds a near-zero scale, but a series whose history is much calmer than its backtest (stuck
+at one value, then moving, or constant but for one day) still gets scores of up to about 33, and a few percent of such
+series set the pool's tail. On a simulation (1,000 Poisson series with a weekly season, seasonal-naive forecasts, 3
+windows, 95%, scored on a hold-out window), 3, 5 and 10% of stuck series widen the other series' intervals ×1.09,
+×1.20 and ×2.49 with the 0.03 floor, and the stuck series cover 0.41-0.66. `coverage.backtest_scale_floor` (c) floors
+each series' scale at c times its own mean |y − ŷ| over the calibration windows: σ_f = max(σ, c × the backtest MAE of
+fold f). Each leave-one-window-out fold leaves its held-out window out of its scale, so those metrics stay honest. The
+scale becomes per model; the metrics still divide by the history scale, so that they compare across models.
+
+On the simulation with 5% stuck series, the other series' intervals widen ×0.98 at c = 1, ×1.04 at c = 0.5 and ×1.11
+at c = 0.25, and the stuck series cover 0.88, 0.73 and 0.56. `pi_calibration_coverage.py` ran the default with the
+0.03 level floor and c = 0.5, 0.75 and 1 (`bt_0p5`, `bt_0p75`, `bt_floor_0p03`; `bt_floor` is c = 1 without the level
+floor, within 0.1% of WIS of `bt_floor_0p03` except on M4 monthly, where the level floor lowers WIS by 0.4-0.8% more) on the pooling study's tables, scored on the same held-out horizon with
+the paired bootstrap against no floor. Runs 275531985023303 (c = 1) and 1042931350805994 (c = 0.5 and 0.75), seed 7, 3
+and 6 windows, with `reuse=true`.
+
+**Coverage 80 / 95 (mean over the 3 models) and WIS relative to no floor (mean over models)**
+
+| Dataset | Windows | no floor | 0.03 level floor | c = 0.5 | c = 0.75 | c = 1 |
+|---|---|---|---|---|---|---|
+| M5 | 3 | 0.795 / 0.950 | 0.795 / 0.950 (+0.0%) | 0.796 / 0.949 (-2.1%) | 0.797 / 0.947 (-2.5%) | 0.799 / 0.947 (-2.5%) |
+| M5 | 6 | 0.791 / 0.947 | 0.791 / 0.947 (+0.0%) | 0.791 / 0.947 (-1.2%) | 0.791 / 0.945 (-1.4%) | 0.790 / 0.944 (-1.4%) |
+| Car Parts | 3 | 0.843 / 0.960 | 0.843 / 0.960 (+0.1%) | 0.848 / 0.962 (-2.8%) | 0.865 / 0.962 (-3.4%) | 0.864 / 0.962 (-3.1%) |
+| Hospital | 3 | 0.799 / 0.948 | 0.799 / 0.948 (-0.1%) | 0.799 / 0.948 (-0.2%) | 0.799 / 0.948 (-0.8%) | 0.799 / 0.947 (-1.3%) |
+| Hospital | 6 | 0.826 / 0.959 | 0.826 / 0.959 (-0.1%) | 0.827 / 0.959 (-0.1%) | 0.826 / 0.958 (-0.5%) | 0.826 / 0.957 (-0.9%) |
+| Web Traffic | 3 | 0.809 / 0.939 | 0.808 / 0.939 (+0.0%) | 0.811 / 0.942 (-1.1%) | 0.814 / 0.943 (-1.5%) | 0.816 / 0.943 (-1.6%) |
+| Web Traffic | 6 | 0.827 / 0.949 | 0.827 / 0.949 (+0.0%) | 0.835 / 0.952 (-0.8%) | 0.837 / 0.952 (-1.1%) | 0.838 / 0.952 (-1.2%) |
+| London smart meters | 3 | 0.847 / 0.963 | 0.847 / 0.963 (+0.0%) | 0.847 / 0.963 (-0.2%) | 0.846 / 0.960 (-0.5%) | 0.844 / 0.958 (-0.4%) |
+| London smart meters | 6 | 0.822 / 0.956 | 0.821 / 0.956 (-0.0%) | 0.821 / 0.955 (-0.8%) | 0.822 / 0.954 (-1.2%) | 0.821 / 0.953 (-1.4%) |
+| Electricity | 3 | 0.711 / 0.857 | 0.711 / 0.857 (+0.0%) | 0.705 / 0.854 (-0.8%) | 0.705 / 0.857 (-1.3%) | 0.707 / 0.858 (-1.4%) |
+| Electricity | 6 | 0.848 / 0.968 | 0.848 / 0.967 (-0.3%) | 0.841 / 0.962 (-1.4%) | 0.840 / 0.959 (-1.6%) | 0.839 / 0.958 (-1.8%) |
+| Online Retail | 3 | 0.838 / 0.953 | 0.838 / 0.953 (+0.0%) | 0.840 / 0.952 (-6.1%) | 0.842 / 0.947 (-6.8%) | 0.844 / 0.925 (-7.1%) |
+| Online Retail | 6 | 0.830 / 0.948 | 0.830 / 0.948 (+0.0%) | 0.830 / 0.946 (-10.2%) | 0.833 / 0.944 (-11.3%) | 0.833 / 0.925 (-12.0%) |
+| TourismLarge | 3 | 0.796 / 0.944 | 0.796 / 0.944 (+0.0%) | 0.796 / 0.943 (-0.8%) | 0.790 / 0.935 (-1.2%) | 0.789 / 0.930 (-1.3%) |
+| TourismLarge | 6 | 0.786 / 0.943 | 0.785 / 0.943 (+0.0%) | 0.786 / 0.941 (-0.2%) | 0.783 / 0.938 (-0.5%) | 0.780 / 0.934 (-0.6%) |
+| M4 monthly | 3 | 0.771 / 0.936 | 0.774 / 0.938 (-1.4%) | 0.773 / 0.930 (-1.8%) | 0.768 / 0.923 (-1.8%) | 0.761 / 0.917 (-1.7%) |
+| M4 monthly | 6 | 0.774 / 0.939 | 0.776 / 0.939 (-1.1%) | 0.775 / 0.934 (-1.6%) | 0.771 / 0.929 (-1.8%) | 0.766 / 0.924 (-1.9%) |
+| Traffic | 3 | 0.787 / 0.911 | 0.788 / 0.911 (+0.1%) | 0.779 / 0.905 (-0.3%) | 0.771 / 0.902 (+0.0%) | 0.769 / 0.904 (+0.2%) |
+| Traffic | 6 | 0.824 / 0.933 | 0.824 / 0.933 (+0.1%) | 0.817 / 0.929 (+0.0%) | 0.808 / 0.925 (+0.3%) | 0.806 / 0.925 (+0.6%) |
+| EPF prices | 3 | 0.809 / 0.921 | 0.809 / 0.921 (+0.0%) | 0.808 / 0.920 (+0.1%) | 0.810 / 0.913 (+0.1%) | 0.804 / 0.912 (-0.1%) |
+| EPF prices | 6 | 0.826 / 0.952 | 0.826 / 0.952 (+0.1%) | 0.823 / 0.946 (+0.7%) | 0.813 / 0.936 (+1.4%) | 0.812 / 0.933 (+1.7%) |
+
+- **The full floor (c = 1) binds for many ordinary series**: their backtest MAE is above their history MAE, so their
+  scores are divided by their own errors and their intervals narrow. WIS falls 1.9% on average, but 95% coverage falls
+  0.8 point on average and up to 2.6 (M4 monthly 0.936 to 0.910, Online Retail 0.953 to 0.925, EPF at 6 windows 0.952
+  to 0.932), and the paired WIS is worse beyond the noise for 13 of 63 dataset × model pairs, by up to 5.1%.
+- **Half the floor (c = 0.5) keeps most of the gain at a fraction of the cost**: WIS falls 1.5% on average (Online
+  Retail −6% and −10%, Car Parts −2.8%, M5 −1 to −2%), 95% coverage falls 0.2 point on average and 0.6 at most, 80%
+  coverage 0.8 at most (Traffic). The paired WIS is better for 27 pairs and worse for 10, by 2.0% at most (M5
+  SeasonalNaive). c = 0.75 sits between them (−1.8% WIS, −0.45 point of 95% coverage).
+- **Decision**: `coverage.backtest_scale_floor` defaults to **0.5**, with the 0.03 level floor kept (it still bounds a
+  series whose backtest errors are tiny too). It removes most of the stuck series' effect on the others (×1.04 instead
+  of ×1.20 at 5%) and lowers WIS on the study's datasets, at 0.6 point of 95% coverage at most. 0 restores the history
+  scale alone.
