@@ -371,6 +371,30 @@ def test_spark_long_backtest_drops_non_finite_and_short_arrays(spark):
     assert len(out) == 0 and (dropped, kept) == (3, 0)
 
 
+def test_spark_pool_statistics_match_a_sort_and_rank(spark):
+    """
+    spark.pool_statistics, the exact order statistics of every fold, pool and step, against numpy_pool_statistics (a
+    sort and a conformal rank on small arrays): rounded scores (ties), two pools, steps pooled or not, both tails, at
+    ranks that are finite and beyond the scores (infinite).
+    """
+    from .calibration_reference import numpy_pool_statistics
+    rng = np.random.default_rng(11)
+    n, w, h = 13, 4, 3
+    e = np.round(rng.normal(0, 1, (n, w, h)), 1)
+    pools = np.array(["A"] * 5 + ["B"] * 8, dtype=object)
+    requests = [("e", 0.1, False, False), ("e", 0.9, True, False), ("e", 0.025, False, True),
+                ("e", 0.975, True, True), ("e", 0.999, True, False)]
+    rows = [{"fold": fold, "pool": pools[i], "step": k + 1, "e": float(e[i, j, k])}
+            for fold in range(w + 1) for i in range(n) for j in range(w) if j != fold for k in range(h)]
+    scored = spark.createDataFrame(pd.DataFrame(rows), "fold int, pool string, step int, e double")
+    got = cs.pool_statistics(spark, scored, {fold: requests for fold in range(w + 1)})
+    for fold in range(w + 1):
+        idx = np.arange(w) if fold == w else np.delete(np.arange(w), fold)
+        expected = numpy_pool_statistics({"e": e[:, idx]}, pools, requests)
+        assert got[fold] == expected, fold
+    assert any(inf for value, inf in got[w].values()) and not all(inf for value, inf in got[w].values())
+
+
 def test_spark_classes_match_pandas(spark):
     rng = np.random.default_rng(5)
     n = 41
