@@ -446,12 +446,18 @@ Every score is divided by a per-series scale sigma_i, computed from the history 
 window (missing or non-finite target values count as 0): the in-sample mean absolute error of the seasonal-naive
 forecast (season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data), smoothly floored at 3% of the series'
 level, sigma_i = sqrt(MAE^2 + (0.03 x mean |y|)^2) (`coverage.scale_floor`). The floor changes a scale by less than
-0.5% where the MAE is above 30% of the level, as for nearly every series of intermittent or volatile data, and more for
-series whose MAE is a few percent of their level (M4 monthly, Electricity); a near-constant history no longer gives a
-near-zero scale whose huge scores would set the pool's tail and widen every other series' intervals (see
-`tests/validation/POOLING_VALIDATION.md`, "Scale floor").
-Series whose scale is zero (an all-zero history) or not finite use the median scale of the others. Scores of
-different series are then comparable, and can be pooled.
+0.5% where the MAE is above 30% of the level, as for nearly every series of intermittent or volatile data, and more
+for series whose MAE is a few percent of their level (M4 monthly, Electricity); a near-constant history no longer
+gives a near-zero scale whose huge scores would set the pool's tail and widen every other series' intervals (see
+`tests/validation/POOLING_VALIDATION.md`, "Scale floor"). Series whose scale is zero (an all-zero history) or not
+finite use the median scale of the others. Scores of different series are then comparable, and can be pooled.
+
+The scores of each model then divide by that scale floored at half the series' own backtest MAE, sigma_f =
+max(sigma_i, 0.5 x mean |y - yhat| over the calibration windows) (`coverage.backtest_scale_floor`), so that a history
+much calmer than the backtest (a series stuck at one value that then moves) cannot give scores that set the pool's
+tail. The floor binds only where the backtest is twice as rough as the history. It is per model, and per fold for the
+leave-one-window-out metrics, which leave their held-out window out of it. The metrics still divide by sigma_i, so
+that they compare across models. See `tests/validation/POOLING_VALIDATION.md`, "Backtest scale floor".
 
 A forecast series without calibration rows (dropped from the calibration for incomplete or non-finite backtest windows,
 or absent from the backtest) gets the model's median correction per level and step, which is in units of sigma, times
@@ -539,7 +545,7 @@ calibration goes in `settings`, the calibration block: the same keys as the `pre
 | `coverage.shrinkage_kappa` | `10` | Strength of the per-series shrinkage toward the pool (conformal tails; CQR corrections with `cqr_pool: series`) |
 | `output_format` | `quantile_map` | Columns of `_scoring_output_intervals`: `quantile_map`, `lo_hi` or `both` |
 | `cqr_pool` | `marginal` | The internal name of `pool`, which also accepts `series` (shrinks the CQR corrections toward the pool). Give `pool` or `cqr_pool`, not both |
-| `coverage` | see `calibration_config` | Advanced: `target`, `group_col` (the internal name of `group_col`), `min_scores_per_group`, `pool_horizon`, `shrinkage_kappa`, `scale_floor` (0.03; 0 for the seasonal-naive MAE alone) |
+| `coverage` | see `calibration_config` | Advanced: `target`, `group_col` (the internal name of `group_col`), `min_scores_per_group`, `pool_horizon`, `shrinkage_kappa`, `scale_floor` (0.03; 0 for the seasonal-naive MAE alone), `backtest_scale_floor` (0.5; 0 for no floor at the backtest MAE) |
 | `cqr_score`, `cqr_tail_split`, `score`, `clip_lower` | see `calibration_config` | Advanced options of the CQR scores, the tail split, the conformal score and the lower clipping |
 
 `use_case` (an argument, not a setting) calibrates only the rows of one use case, when the forecast tables are shared by

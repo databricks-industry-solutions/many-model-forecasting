@@ -33,6 +33,11 @@ def spark_session():
             "org.apache.spark.sql.delta.catalog.DeltaCatalog",
         )
         .config("spark.sql.warehouse.dir", str(spark_warehouse_path))
+        # The Spark UI keeps the plan of every query it ran; with the calibration's large plans, a module of tests
+        # fills the default 1 GB heap of a local session. Keep only the recent ones.
+        .config("spark.sql.ui.retainedExecutions", "20")
+        .config("spark.ui.retainedJobs", "50")
+        .config("spark.ui.retainedStages", "50")
         .getOrCreate()
     )
     yield session

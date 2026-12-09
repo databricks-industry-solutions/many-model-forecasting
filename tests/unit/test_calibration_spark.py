@@ -260,7 +260,8 @@ def test_spark_output_rows(spark, overrides, method, target, weight):
     ids, y, yhat, sigma, labels, native = _data()
     n, w, h = y.shape
     # 30 scores per pool and step: C (2 series x 4 windows) is merged into __other__, A and B keep their pool.
-    pi = _pi(**{**overrides, "coverage": {**overrides["coverage"], "min_scores_per_group": 30}})
+    pi = _pi(**{**overrides, "coverage": {**overrides["coverage"], "min_scores_per_group": 30,
+                                          "backtest_scale_floor": 0.0}})  # sigma is then the input scale
     eval_sdf, feats = _frames(spark, ids, y, yhat, sigma, labels, native)
     result, _ = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", "AutoETS", pi, 0.0,
                                          cs.Materializer(spark, "default.pi_tmp"))

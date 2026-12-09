@@ -23,7 +23,9 @@ from .calibration_reference import calibrate_model
 
 
 def _pi(**overrides):
-    base = {"coverage": {"min_scores_per_group": 1}}
+    # Without the backtest scale floor: the hand computations here use the history scale (the floor is tested in
+    # test_numerical_edge_cases.py).
+    base = {"coverage": {"min_scores_per_group": 1, "backtest_scale_floor": 0.0}}
     for k, v in overrides.items():
         if k == "coverage":
             base["coverage"].update(v)

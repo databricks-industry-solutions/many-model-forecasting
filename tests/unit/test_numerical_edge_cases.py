@@ -111,12 +111,13 @@ def test_one_series_with_a_tiny_scale_does_not_widen_the_others(backtest):
 
 def _few_tiny_scales(backtest, method):
     """The 95% corrections of the other series, without and with two series of 60 (3%, beyond the 2.5% tail at 95%)
-    whose scale is 1e-4 next to 3."""
+    whose scale is 1e-4 next to 3, at the raw scale (no backtest scale floor)."""
     y, yhat, sigma, native = backtest
-    ref = calibrate_model(y, yhat, sigma, _pi(method=method), native=native, clip_lower=0.0)
+    pi = _pi(method=method, coverage={"backtest_scale_floor": 0.0})
+    ref = calibrate_model(y, yhat, sigma, pi, native=native, clip_lower=0.0)
     tiny = sigma.copy()
     tiny[:2] = 1e-4
-    got = calibrate_model(y, yhat, tiny, _pi(method=method), native=native, clip_lower=0.0)
+    got = calibrate_model(y, yhat, tiny, pi, native=native, clip_lower=0.0)
     return ({k: np.abs(ref[95][k][2:]).mean() for k in ("q_lo", "q_hi")},
             {k: np.abs(got[95][k][2:]).mean() for k in ("q_lo", "q_hi")})
 

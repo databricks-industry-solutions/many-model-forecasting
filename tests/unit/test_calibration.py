@@ -32,9 +32,13 @@ TOL = 1e-9
 
 
 def _pi(method="conformal", **coverage):
-    """A resolved block with min_scores_per_group 1 (no group is merged) and the given coverage settings."""
+    """
+    A resolved block with min_scores_per_group 1 (no group is merged) and the given coverage settings, without the
+    backtest scale floor: these tests check the fit at the history scale (the notebook's), the floor is tested in
+    test_numerical_edge_cases.py.
+    """
     return resolve_prediction_intervals_conf(
-        {"method": method, "coverage": {"min_scores_per_group": 1, **coverage}})
+        {"method": method, "coverage": {"min_scores_per_group": 1, "backtest_scale_floor": 0.0, **coverage}})
 
 
 def _fit(scores, level, labels=None, **coverage):
@@ -289,7 +293,7 @@ def test_golden_cqr(golden, W, level):
                 continue
             pi = resolve_prediction_intervals_conf({
                 "method": "cqr", "cqr_score": score, "cqr_tail_split": tail_split, "cqr_pool": pool,
-                "coverage": {"min_scores_per_group": 1, "shrinkage_kappa": kappa or 10,
+                "coverage": {"min_scores_per_group": 1, "shrinkage_kappa": kappa or 10, "backtest_scale_floor": 0.0,
                              "group_col": None if pool == "marginal" else "auto"}})
             r = calibrate_model(golden["Y_cal"][:, -W:, :], yhat_cal[:, -W:, :], sigma, pi, labels=labels,
                                 native=native, clip_lower=0.0)[level]

@@ -42,8 +42,9 @@ DEFAULT_PREDICTION_INTERVALS: Dict[str, Any] = {
         "scale_floor": 0.03,
         # c: floor each series' scale at c times its own mean |y - yhat| over the calibration windows (per model; per
         # fold for the leave-one-window-out metrics, without the held-out window), so that a history much calmer than
-        # the backtest cannot give scores that set a pool's tail. 0: no floor.
-        "backtest_scale_floor": 0.0,
+        # the backtest cannot give scores that set a pool's tail. 0.5 binds only where the backtest is twice as rough
+        # as the history (tests/validation/POOLING_VALIDATION.md, "Backtest scale floor"). 0: no floor.
+        "backtest_scale_floor": 0.5,
     },
     "score": "signed_normalized",
     "clip_lower": "auto",
