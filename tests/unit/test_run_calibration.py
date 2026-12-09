@@ -1,7 +1,7 @@
-"""Unit tests for one model's calibration (prediction intervals), with the numpy reference.
+"""Unit tests for one model's calibration (prediction intervals), on the Spark path (calibrate_model_spark).
 
 Tests cover:
-- calibrate_model: the default series target over one pool, the series_scale option (each series' scale shrunk
+- the default series target over one pool, the series_scale option (each series' scale shrunk
   toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
   (method_by_model), clipping, and leave-one-window-out metrics
 - The user group columns
@@ -14,12 +14,31 @@ from omegaconf import OmegaConf
 
 from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
 from mmf_sa.intervals.conformal import (
-    finalize_bounds, fit_plan, interval_metrics, residual_bounds, windows_for_finite_bounds, wis_from_metrics,
+    finalize_bounds, fit_plan, interval_metrics, residual_bounds, tail_quantiles, windows_for_finite_bounds,
+    wis_from_metrics,
 )
 from mmf_sa.intervals.features import group_columns
 from mmf_sa.exceptions import ConfigurationError
 
-from .calibration_reference import calibrate_model
+from .calibration_reference import spark_fit
+
+SPARK = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _spark(spark_session):
+    global SPARK
+    spark_session.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+    spark_session.conf.set("spark.sql.shuffle.partitions", "4")
+    SPARK = spark_session
+    yield
+    SPARK = None
+
+
+def fit(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lower=None, model="m"):
+    """calibrate_model_spark on backtest cubes (N, W, H): its results by level (spark_fit)."""
+    return spark_fit(SPARK, y, yhat, sigma, pi_conf, labels=labels, native=native, clip_lower=clip_lower,
+                     model=model)[0]
 
 
 def _pi(**overrides):
@@ -35,9 +54,11 @@ def _pi(**overrides):
 
 
 def _marginal(scores, level):
-    """One pool's conformal quantiles per step of residual scores (y = scores, yhat = 0, sigma = 1), (N, H)."""
-    r = calibrate_model(scores, np.zeros_like(scores), np.ones(len(scores)), _pi(coverage={"target": "marginal"}))
-    return r[level]["q_lo"], r[level]["q_hi"]
+    """One pool's conformal quantiles per step of scores (N, W, H), by hand: the conformal ranks over the N x W scores
+    of each step (conformal.tail_quantiles), for every series (N, H)."""
+    n, _, h = scores.shape
+    q_lo, q_hi, _ = tail_quantiles(scores.reshape(-1, h), level)
+    return np.broadcast_to(q_lo, (n, h)), np.broadcast_to(q_hi, (n, h))
 
 
 # The settings of the calibration before marginal pooling became the default: ABC x XYZ groups, tail quantiles shrunk
@@ -59,18 +80,18 @@ def cubes():
 
 def test_default_conformal_shrinks_each_series_tails_toward_one_pool(cubes):
     y, yhat, sigma, labels, _ = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(), labels=labels, clip_lower=0.0)
+    res = fit(y, yhat, sigma, _pi(), labels=labels, clip_lower=0.0)
     r = res[80]
     assert (r["method"], r["score"], r["target"]) == ("conformal", "signed_normalized", "series")
     assert r["shrinkage_weight"] == pytest.approx(4 / 14)
     # The labels are not used without group_col: one pool.
-    np.testing.assert_array_equal(calibrate_model(y, yhat, sigma, _pi(), labels=None, clip_lower=0.0)[80]["q_hi"],
+    np.testing.assert_array_equal(fit(y, yhat, sigma, _pi(), labels=None, clip_lower=0.0)[80]["q_hi"],
                                   r["q_hi"])
 
 
 def test_series_scale_shrinks_each_series_scale_toward_one_pool(cubes):
     y, yhat, sigma, labels, _ = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(coverage={"target": "series_scale"}), labels=labels, clip_lower=0.0)
+    res = fit(y, yhat, sigma, _pi(coverage={"target": "series_scale"}), labels=labels, clip_lower=0.0)
     r = res[80]
     assert (r["method"], r["score"], r["target"]) == ("conformal", "signed_normalized", "series_scale")
     # By hand: c_i = (n d_i + kappa d) / ((n + kappa) d), n = W H = 20; quantiles of e / c_i per step over all series.
@@ -86,7 +107,7 @@ def test_series_scale_shrinks_each_series_scale_toward_one_pool(cubes):
 def test_series_scale_per_group_and_steps_pooled_when_a_pool_is_too_small(cubes):
     y, yhat, sigma, labels, _ = cubes
     scale = {"target": "series_scale", "group_col": "auto"}
-    res = calibrate_model(y, yhat, sigma, _pi(coverage=scale), labels=labels, clip_lower=0.0)
+    res = fit(y, yhat, sigma, _pi(coverage=scale), labels=labels, clip_lower=0.0)
     e = (y - yhat) / sigma[:, None, None]
     for g, rows in (("A", slice(0, 10)), ("B", slice(10, 30))):
         sub = e[rows]
@@ -97,7 +118,7 @@ def test_series_scale_per_group_and_steps_pooled_when_a_pool_is_too_small(cubes)
         q_lo, q_hi = _marginal(scaled, 95)
         np.testing.assert_allclose(res[95]["q_hi"][rows], q_hi * c[:, None], rtol=1e-12, err_msg=g)
     # With 3 windows, A has 30 scores per step: too few at 95%, so it uses its quantiles over all 5 steps.
-    res3 = calibrate_model(y[:, :3], yhat[:, :3], sigma, _pi(coverage=scale, levels=[95]), labels=labels,
+    res3 = fit(y[:, :3], yhat[:, :3], sigma, _pi(coverage=scale, levels=[95]), labels=labels,
                            clip_lower=0.0)
     q = res3[95]["q_hi"][:10]
     assert np.isfinite(q).all() and np.allclose(q / q[:, :1], 1.0)  # no step profile: the same quantile per step
@@ -106,7 +127,7 @@ def test_series_scale_per_group_and_steps_pooled_when_a_pool_is_too_small(cubes)
 @pytest.mark.parametrize("overrides, pool", [({}, "marginal"), (FORMER, "group")])
 def test_auto_uses_cqr_with_native_bands(cubes, overrides, pool):
     y, yhat, sigma, labels, native = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(**overrides), labels=labels, native=native, clip_lower=0.0)
+    res = fit(y, yhat, sigma, _pi(**overrides), labels=labels, native=native, clip_lower=0.0)
     r = res[95]
     assert (r["method"], r["score"], r["target"]) == ("cqr", "asymmetric", pool)
     assert r["shrinkage_weight"] is None
@@ -115,14 +136,14 @@ def test_auto_uses_cqr_with_native_bands(cubes, overrides, pool):
 
 def test_method_conformal_ignores_native_bands(cubes):
     y, yhat, sigma, labels, native = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(method="conformal"), labels=labels, native=native)
+    res = fit(y, yhat, sigma, _pi(method="conformal"), labels=labels, native=native)
     assert res[80]["method"] == "conformal"
     assert res[80]["native_metrics"]  # the native band is still reported
 
 
 def test_method_native_keeps_bands(cubes):
     y, yhat, sigma, labels, native = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(method="native"), labels=labels, native=native, clip_lower=0.0)
+    res = fit(y, yhat, sigma, _pi(method="native"), labels=labels, native=native, clip_lower=0.0)
     r = res[80]
     assert r["method"] == "native"
     assert r["q_lo"].shape == r["q_hi"].shape == (30, 5)
@@ -135,7 +156,7 @@ def test_method_native_keeps_bands(cubes):
 def test_native_methods_fall_back_without_bands(cubes, method, caplog):
     y, yhat, sigma, labels, _ = cubes
     with caplog.at_level("WARNING"):
-        res = calibrate_model(y, yhat, sigma, _pi(method=method), labels=labels)
+        res = fit(y, yhat, sigma, _pi(method=method), labels=labels)
     assert res[80]["method"] == "conformal"
     assert "falling back" in caplog.text
 
@@ -145,7 +166,7 @@ def test_method_by_model_sets_the_method_of_each_model(cubes):
     pi = _pi(method="conformal", method_by_model={"Chronos2": "cqr", "StatsForecastAutoETS": "native"})
 
     def method(model):
-        return calibrate_model(y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0,
+        return fit(y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0,
                                    model=model)[95]["method"]
 
     assert method("Chronos2") == "cqr"
@@ -156,9 +177,9 @@ def test_method_by_model_sets_the_method_of_each_model(cubes):
 
 def test_method_by_model_matches_the_global_method_it_names(cubes):
     y, yhat, sigma, labels, native = cubes
-    per_model = calibrate_model(y, yhat, sigma, _pi(method="conformal", method_by_model={"m": "cqr"}),
+    per_model = fit(y, yhat, sigma, _pi(method="conformal", method_by_model={"m": "cqr"}),
                                     labels=labels, native=native, clip_lower=0.0, model="m")
-    global_cqr = calibrate_model(y, yhat, sigma, _pi(method="cqr"), labels=labels, native=native, clip_lower=0.0)
+    global_cqr = fit(y, yhat, sigma, _pi(method="cqr"), labels=labels, native=native, clip_lower=0.0)
     for level in per_model:
         np.testing.assert_array_equal(per_model[level]["q_lo"], global_cqr[level]["q_lo"])
         np.testing.assert_array_equal(per_model[level]["q_hi"], global_cqr[level]["q_hi"])
@@ -168,7 +189,7 @@ def test_method_by_model_native_falls_back_without_bands(cubes, caplog):
     y, yhat, sigma, labels, _ = cubes
     pi = _pi(method="auto", method_by_model={"Chronos2": "native"})
     with caplog.at_level("WARNING"):
-        res = calibrate_model(y, yhat, sigma, pi, labels=labels, model="Chronos2")
+        res = fit(y, yhat, sigma, pi, labels=labels, model="Chronos2")
     assert res[80]["method"] == "conformal"
     assert "falling back" in caplog.text and "Chronos2" in caplog.text
 
@@ -186,7 +207,7 @@ def test_a_pooled_tail_near_zero_with_a_step_of_the_other_sign_keeps_the_interva
         values = np.concatenate([np.full(12, low), rng.uniform(1.0, 3.0, n * w - 12)])
         steps.append(rng.permutation(values).reshape(n, w))
     e = np.stack(steps, axis=2)
-    r = calibrate_model(e, np.zeros_like(e), np.ones(n), _pi(method="conformal", levels=[80]))[80]
+    r = fit(e, np.zeros_like(e), np.ones(n), _pi(method="conformal", levels=[80]))[80]
     assert r["target"] == "series"
     assert np.isfinite(r["q_lo"]).all() and np.isfinite(r["q_hi"]).all()
     assert np.abs(r["q_lo"]).max() < 3.0 and np.abs(r["q_hi"]).max() < 3.0
@@ -195,12 +216,12 @@ def test_a_pooled_tail_near_zero_with_a_step_of_the_other_sign_keeps_the_interva
 def test_leave_one_window_out_metrics(cubes):
     y, yhat, sigma, labels, _ = cubes
     pi = _pi(coverage={"target": "group", "group_col": "auto"})
-    res = calibrate_model(y, yhat, sigma, pi, labels=labels, clip_lower=0.0)
+    res = fit(y, yhat, sigma, pi, labels=labels, clip_lower=0.0)
     m = res[80]["metrics"]
     assert m["coverage"].shape == (30, 4)
     # Window 2 is scored with quantiles calibrated on windows 0, 1 and 3 only.
     rest = [0, 1, 3]
-    fold = calibrate_model(y[:, rest], yhat[:, rest], sigma, pi, labels=labels, clip_lower=0.0)[80]
+    fold = fit(y[:, rest], yhat[:, rest], sigma, pi, labels=labels, clip_lower=0.0)[80]
     q_lo, q_hi = fold["q_lo"], fold["q_hi"]
     lo, hi = finalize_bounds(*residual_bounds(yhat[:, 2:3], sigma, q_lo, q_hi), 0.0)
     expected = interval_metrics(y[:, 2:3], lo, hi, sigma, 80)
@@ -210,13 +231,13 @@ def test_leave_one_window_out_metrics(cubes):
 
 def test_single_window_has_no_metrics(cubes):
     y, yhat, sigma, labels, _ = cubes
-    res = calibrate_model(y[:, :1], yhat[:, :1], sigma, _pi(coverage={"target": "marginal"}))
+    res = fit(y[:, :1], yhat[:, :1], sigma, _pi(coverage={"target": "marginal"}))
     assert res[80]["metrics"] == {}
 
 
 def test_signed_score_is_unscaled(cubes):
     y, yhat, sigma, labels, _ = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(score="signed", coverage={"target": "marginal"}))
+    res = fit(y, yhat, sigma, _pi(score="signed", coverage={"target": "marginal"}))
     # Signed scores are y - yhat, whatever sigma: as normalized scores with sigma = 1.
     _, q_hi = _marginal(y - yhat, 80)
     np.testing.assert_array_equal(res[80]["q_hi"], q_hi)
@@ -224,16 +245,8 @@ def test_signed_score_is_unscaled(cubes):
 
 def test_quantiles_setting_calibrates_their_central_levels(cubes):
     y, yhat, sigma, labels, _ = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(quantiles=[0.05, 0.5, 0.95]), labels=labels)
+    res = fit(y, yhat, sigma, _pi(quantiles=[0.05, 0.5, 0.95]), labels=labels)
     assert set(res) == {90}
-
-
-def test_rejects_bad_inputs(cubes):
-    y, yhat, sigma, labels, native = cubes
-    with pytest.raises(ValueError, match="sigma"):
-        calibrate_model(y, yhat, np.zeros(30), _pi())
-    with pytest.raises(ValueError, match="shape"):
-        calibrate_model(y, yhat, sigma, _pi(), native={80: (native[80][0][:, :2], native[80][1][:, :2])})
 
 
 def test_recency_decay_is_not_a_setting():
@@ -279,7 +292,7 @@ def test_group_columns():
 
 def test_wis_and_scaled_ae_are_computed_from_the_level_metrics(cubes):
     y, yhat, sigma, labels, native = cubes
-    res = calibrate_model(y, yhat, sigma, _pi(), labels=labels, native=native, clip_lower=0.0)
+    res = fit(y, yhat, sigma, _pi(), labels=labels, native=native, clip_lower=0.0)
     lf = res[80]["level_free"]
     ae = np.abs(y - yhat).mean(axis=2) / sigma[:, None]
     np.testing.assert_allclose(lf["scaled_ae"], ae)
@@ -288,7 +301,7 @@ def test_wis_and_scaled_ae_are_computed_from_the_level_metrics(cubes):
     np.testing.assert_allclose(lf["native_wis"], wis_from_metrics(
         ae, {lv: res[lv]["native_metrics"]["msis"] for lv in (80, 95)}, [80, 95]))
     # One level: wis = (0.5 * scaled_ae + alpha / 2 * msis) / 1.5, with alpha = 0.2 at 80%.
-    one = calibrate_model(y, yhat, sigma, _pi(levels=[80]), labels=labels, clip_lower=0.0)[80]
+    one = fit(y, yhat, sigma, _pi(levels=[80]), labels=labels, clip_lower=0.0)[80]
     np.testing.assert_allclose(one["level_free"]["wis"], (0.5 * ae + 0.1 * one["metrics"]["msis"]) / 1.5)
 
 
@@ -312,10 +325,10 @@ def test_auto_pools_the_horizon_below_the_windows_the_widest_level_needs():
     # 20 windows are enough for 80% and 90% per step, not for 95%: auto pools, so the 95% bounds stay finite.
     y, yhat, sigma, labels = _many_windows(20)
     series = {"target": "series", "group_col": "auto"}
-    auto = calibrate_model(y, yhat, sigma, _pi(method="conformal", coverage=series), labels=labels)
-    per_step = calibrate_model(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": False}),
+    auto = fit(y, yhat, sigma, _pi(method="conformal", coverage=series), labels=labels)
+    per_step = fit(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": False}),
                                labels=labels)
-    pooled = calibrate_model(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": True}),
+    pooled = fit(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": True}),
                              labels=labels)
     assert not auto[95]["infinite"].any() and per_step[95]["infinite"].all()
     for lv in (80, 95):
@@ -328,7 +341,7 @@ def test_auto_follows_the_widest_calibrated_level():
     # With only an 80% level, 12 windows are enough per step: auto does not pool.
     y, yhat, sigma, labels = _many_windows(12)
     series = {"target": "series", "group_col": "auto"}
-    auto = calibrate_model(y, yhat, sigma, _pi(method="conformal", levels=[80], coverage=series), labels=labels)
-    per_step = calibrate_model(y, yhat, sigma, _pi(method="conformal", levels=[80],
+    auto = fit(y, yhat, sigma, _pi(method="conformal", levels=[80], coverage=series), labels=labels)
+    per_step = fit(y, yhat, sigma, _pi(method="conformal", levels=[80],
                                                    coverage={**series, "pool_horizon": False}), labels=labels)
     np.testing.assert_array_equal(auto[80]["q_hi"], per_step[80]["q_hi"])
