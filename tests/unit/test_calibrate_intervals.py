@@ -220,7 +220,6 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
     rows, dropped from the calibration) has sigma 100 in the features; "new" (no backtest rows) has its scale
     computed from train_data; "nohist" (no training rows) uses the median sigma of the calibrated series.
     """
-    from .calibration_reference import series_features
     uid = uuid.uuid4().hex[:8]
     sc_view, prefix = f"pi_fb_sc_{uid}", f"default.pi_fb_{uid}"
     calibrated = ["s0", "s1", "s2", "s3"]
@@ -245,8 +244,9 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
         rows, _ = calibrator.scoring_intervals("M", run, cal, features, calibrator.materializer())
         out = rows.toPandas().set_index("unique_id")
         assert len(out) == 7
-        new_sigma = series_features(train["y"].to_numpy()[-365:], season_length=7,
-                                    scale_floor=pi.coverage.scale_floor)["sigma"]
+        # Its seasonal-naive MAE over its history (98 days, within the 365 read), floored at 0.03 x its level.
+        hist = train["y"].to_numpy()
+        new_sigma = np.hypot(np.abs(hist[7:] - hist[:-7]).mean(), pi.coverage.scale_floor * np.abs(hist).mean())
         assert new_sigma > 50  # about 100 times the scale of the calibrated series
         for sid, sigma in [("s0", 1.0), ("big", 100.0), ("new", new_sigma), ("nohist", 1.0)]:
             np.testing.assert_allclose(out.loc[sid, "y_lo_80"], [10.0 - sigma] * 3, rtol=1e-12, err_msg=sid)
@@ -520,12 +520,13 @@ def test_calibration_options_are_settings_not_keyword_arguments(configured):
         configured(levels=[80])
 
 
-def test_fallback_corrections_in_spark_match_the_pandas_reference(spark_session):
+def test_fallback_corrections_by_hand(spark_session):
     """
-    The Spark fallback of calibrate_intervals equals the pandas reference (apply_calibration's), on 4 series (even
-    medians) and two levels: method ties at 80 go to the smallest value, and the 95 mode is the majority, not the first.
+    The fallback corrections of series without calibration, on 4 series (even medians: the mean of the middle two)
+    and two levels: per level and step, the median q_lo and q_hi over the series; per level, the median sigma and the
+    most frequent method and score. Ties at 80 (2 cqr, 2 conformal; 2 signed, 2 signed_normalized) go to the smallest
+    value; at 95 the mode is the majority (3 cqr), not the first series' method.
     """
-    from .calibration_reference import _corrections
     rng = np.random.default_rng(5)
     methods = {80.0: ["cqr", "conformal", "cqr", "conformal"], 95.0: ["cqr", "cqr", "conformal", "cqr"]}
     scores = {80.0: ["signed", "signed_normalized", "signed_normalized", "signed"], 95.0: ["signed"] * 4}
@@ -539,15 +540,15 @@ def test_fallback_corrections_in_spark_match_the_pandas_reference(spark_session)
                              "method": methods[level][i], "score": scores[level][i]})
     pdf = pd.DataFrame(rows)
     got = _calibrator(spark_session).fallback_corrections(spark_session.createDataFrame(pdf))
-    _, want = _corrections(pdf, "uid")
-    assert set(got) == set(want) == {80.0, 95.0}
-    for lv in want:
-        np.testing.assert_allclose(got[lv]["q_lo"], want[lv]["q_lo"], rtol=0, atol=1e-12)
-        np.testing.assert_allclose(got[lv]["q_hi"], want[lv]["q_hi"], rtol=0, atol=1e-12)
-        assert got[lv]["sigma"] == pytest.approx(want[lv]["sigma"], abs=1e-12)
-        assert (got[lv]["method"], got[lv]["score"]) == (want[lv]["method"], want[lv]["score"])
-    assert (want[80.0]["method"], want[80.0]["score"]) == ("conformal", "signed")
-    assert want[95.0]["method"] == "cqr"
+    assert set(got) == {80.0, 95.0}
+    for lv in (80.0, 95.0):
+        at = pdf[pdf["level"] == lv]
+        for side in ("q_lo", "q_hi"):
+            middle = [np.sort(at.loc[at["step"] == step, side].to_numpy())[1:3].mean() for step in (1, 2, 3)]
+            np.testing.assert_allclose(got[lv][side], middle, rtol=0, atol=1e-12)
+        assert got[lv]["sigma"] == pytest.approx(np.sort(at.drop_duplicates("uid")["sigma"])[1:3].mean(), abs=1e-12)
+    assert (got[80.0]["method"], got[80.0]["score"]) == ("conformal", "signed")
+    assert (got[95.0]["method"], got[95.0]["score"]) == ("cqr", "signed")
 
 
 def test_combined_wis_over_several_passes_is_wis_from_metrics(spark_session):
