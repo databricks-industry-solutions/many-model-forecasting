@@ -22,7 +22,8 @@
 # MAGIC   sigma = sqrt(MAE^2 + (epsilon level)^2) (`coverage.scale_floor`); the distribution of MAE / level is in
 # MAGIC   `scale_ratio`.
 # MAGIC * `bt_floor`, `bt_floor_0p03`: the default with each series' scale also floored at its own backtest MAE
-# MAGIC   (`coverage.backtest_scale_floor`), without and with the 0.03 level floor.
+# MAGIC   (`coverage.backtest_scale_floor` 1), without and with the 0.03 level floor; `bt_0p5`, `bt_0p75`: floored at
+# MAGIC   0.5 and 0.75 times the backtest MAE.
 # MAGIC
 # MAGIC With `reuse` set, the forecasts and calibrations of an earlier run with the same dataset, windows and seed are
 # MAGIC read from their tables instead of being recomputed.
@@ -397,8 +398,11 @@ SCALE_FLOORS = (0.01, 0.03, 0.05)
 for eps in SCALE_FLOORS:
     CONFIGS[f"floor_{str(eps).replace('.', 'p')}"] = {"coverage": {"scale_floor": eps}}
 # The scale floored at each series' backtest MAE (coverage.backtest_scale_floor), without and with the 0.03 floor.
-CONFIGS["bt_floor"] = {"coverage": {"scale_floor": 0.0, "backtest_scale_floor": True}}
-CONFIGS["bt_floor_0p03"] = {"coverage": {"scale_floor": 0.03, "backtest_scale_floor": True}}
+CONFIGS["bt_floor"] = {"coverage": {"scale_floor": 0.0, "backtest_scale_floor": 1.0}}
+CONFIGS["bt_floor_0p03"] = {"coverage": {"scale_floor": 0.03, "backtest_scale_floor": 1.0}}
+# A fraction c of the backtest MAE: the floor binds only where the backtest is 1 / c times rougher than the history.
+for c in (0.5, 0.75):
+    CONFIGS[f"bt_{str(c).replace('.', 'p')}"] = {"coverage": {"scale_floor": 0.03, "backtest_scale_floor": c}}
 calibration, merged = {}, {}
 for name, kwargs in CONFIGS.items():
     # With reuse, a configuration whose tables an earlier run wrote is read, not calibrated again.
