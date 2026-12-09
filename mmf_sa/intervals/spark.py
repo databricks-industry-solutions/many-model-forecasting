@@ -323,20 +323,20 @@ def folded(long: DataFrame, w: int) -> DataFrame:
             .withColumn("sigma", F.element_at("_sigmas", F.col("fold") + 1)))
 
 
-def fold_scale_column(long: DataFrame, series_col: str, w: int, h: int, floor: bool) -> DataFrame:
+def fold_scale_column(long: DataFrame, series_col: str, w: int, h: int, floor: float) -> DataFrame:
     """
     long with _sigmas, each series' scale in every fold (W + 1 values, fold j < W leaving window j out, fold W using
-    every window), as intervals.conformal.fold_scales: the history scale sigma, floored with floor at the series'
-    mean |y - yhat| over the fold's windows, from its sums per window.
+    every window), as intervals.conformal.fold_scales: the history scale sigma, floored at floor (c) times the
+    series' mean |y - yhat| over the fold's windows, from its sums per window.
     """
-    if not floor:
+    if not floor > 0:
         return long.withColumn("_sigmas", F.array(*[F.col("sigma")] * (w + 1)))
     sums = (long.groupBy(series_col, "window").agg(F.sum(F.abs(F.col("y") - F.col("yhat"))).alias("_abs"))
             .groupBy(series_col).agg(F.sum("_abs").alias("_total"),
                                      F.map_from_entries(F.collect_list(F.struct("window", "_abs"))).alias("_by_w")))
-    sigma, total = F.col("sigma"), F.col("_total")
-    folds = [F.greatest(sigma, (total - F.element_at("_by_w", F.lit(j))) / F.lit(float((w - 1) * h))) if w >= 2
-             else sigma for j in range(w)] + [F.greatest(sigma, total / F.lit(float(w * h)))]
+    sigma, total, c = F.col("sigma"), F.col("_total"), F.lit(float(floor))
+    folds = [F.greatest(sigma, c * ((total - F.element_at("_by_w", F.lit(j))) / F.lit(float((w - 1) * h))))
+             if w >= 2 else sigma for j in range(w)] + [F.greatest(sigma, c * (total / F.lit(float(w * h))))]
     return (long.join(sums, on=series_col, how="inner")
             .withColumn("_sigmas", F.array(*folds)).drop("_total", "_by_w"))
 

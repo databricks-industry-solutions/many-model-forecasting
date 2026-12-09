@@ -158,9 +158,11 @@ def test_fold_scales_leave_the_held_out_window_out():
     scale of every fold that contains it, never of fold 0, which holds it out."""
     y = np.zeros((1, 3, 2))
     yhat = np.array([[[100.0, 100.0], [1.0, 1.0], [3.0, 3.0]]])  # |errors| 100, 1 and 3
-    np.testing.assert_allclose(fold_scales(np.array([0.5]), y, yhat, floor=True), [[2.0, 51.5, 50.5, 104 / 3]])
-    np.testing.assert_allclose(fold_scales(np.array([5.0]), y, yhat, floor=True), [[5.0, 51.5, 50.5, 104 / 3]])
-    np.testing.assert_allclose(fold_scales(np.array([0.5]), y, yhat, floor=False), [[0.5] * 4])
+    np.testing.assert_allclose(fold_scales(np.array([0.5]), y, yhat, floor=1.0), [[2.0, 51.5, 50.5, 104 / 3]])
+    np.testing.assert_allclose(fold_scales(np.array([5.0]), y, yhat, floor=1.0), [[5.0, 51.5, 50.5, 104 / 3]])
+    np.testing.assert_allclose(fold_scales(np.array([0.5]), y, yhat, floor=0.0), [[0.5] * 4])
+    # A fraction c of the backtest MAE: 0.5 x (2, 51.5, 50.5, 34.67), and sigma where that is below it.
+    np.testing.assert_allclose(fold_scales(np.array([5.0]), y, yhat, floor=0.5), [[5.0, 25.75, 25.25, 52 / 3]])
 
 
 def test_leave_one_window_out_metrics_use_the_folds_scale(backtest):
@@ -169,7 +171,7 @@ def test_leave_one_window_out_metrics_use_the_folds_scale(backtest):
     y, yhat, sigma, _ = backtest
     y4 = np.concatenate([y, y[:, :1] * 1.5], axis=1)  # a 4th window with larger errors
     yhat4 = np.concatenate([yhat, yhat[:, :1]], axis=1)
-    pi = _pi(method="conformal", coverage={"backtest_scale_floor": True})
+    pi = _pi(method="conformal", coverage={"backtest_scale_floor": 1.0})
     res = calibrate_model(y4, yhat4, sigma, pi)[80]
     rest = [0, 1, 3]
     scale = np.maximum(sigma, np.abs(y4[:, rest] - yhat4[:, rest]).mean(axis=(1, 2)))
@@ -218,9 +220,20 @@ def _stuck_scores(share, one_off, floor):
 def test_stuck_series_widen_the_others_without_the_backtest_floor(one_off):
     """5% of series stuck in their history and moving in the backtest: with the history scale alone (floored at
     0.03 x level), the other series' 95% intervals widen and over-cover, and the stuck series under-cover."""
-    base, _, _ = _stuck_scores(0.0, one_off, floor=False)
-    width, cover, cover_stuck = _stuck_scores(0.05, one_off, floor=False)
+    base, _, _ = _stuck_scores(0.0, one_off, floor=0.0)
+    width, cover, cover_stuck = _stuck_scores(0.05, one_off, floor=0.0)
     assert width > 1.1 * base and cover > 0.97 and cover_stuck < 0.6
+
+
+@pytest.mark.parametrize("one_off", [False, True])
+@pytest.mark.parametrize("share", [0.03, 0.05, 0.10])
+def test_half_the_backtest_floor_mostly_keeps_the_others_intervals(share, one_off):
+    """With c = 0.5 the floor binds only where the backtest is twice as rough as the history: the other series'
+    intervals widen by at most 15% (x1.04 at 5%, against x1.2 without), and the stuck series cover above 0.65 (0.41
+    without)."""
+    base, _, _ = _stuck_scores(0.0, one_off, floor=0.5)
+    width, cover, cover_stuck = _stuck_scores(share, one_off, floor=0.5)
+    assert width < 1.15 * base and cover < 0.975 and cover_stuck > 0.65
 
 
 @pytest.mark.parametrize("one_off", [False, True])
@@ -228,8 +241,8 @@ def test_stuck_series_widen_the_others_without_the_backtest_floor(one_off):
 def test_the_backtest_floor_keeps_the_others_intervals_next_to_stuck_series(share, one_off):
     """With the backtest floor the other series' intervals stay within 5% of those without stuck series, their
     coverage near 95%, and the stuck series cover at least 0.8."""
-    base, _, _ = _stuck_scores(0.0, one_off, floor=True)
-    width, cover, cover_stuck = _stuck_scores(share, one_off, floor=True)
+    base, _, _ = _stuck_scores(0.0, one_off, floor=1.0)
+    width, cover, cover_stuck = _stuck_scores(share, one_off, floor=1.0)
     assert width < 1.05 * base and 0.93 < cover < 0.96 and cover_stuck > 0.8
 
 
@@ -397,6 +410,8 @@ def test_scale_floor_leaves_ordinary_scales_almost_unchanged():
 def test_scale_floor_setting():
     assert resolve_prediction_intervals_conf({}).coverage.scale_floor == 0.03
     assert resolve_prediction_intervals_conf({"coverage": {"scale_floor": 0.03}}).coverage.scale_floor == 0.03
+    with pytest.raises(Exception, match="backtest_scale_floor must be a number >= 0"):
+        resolve_prediction_intervals_conf({"coverage": {"backtest_scale_floor": -1}})
     with pytest.raises(Exception, match="scale_floor must be a number >= 0"):
         resolve_prediction_intervals_conf({"coverage": {"scale_floor": -0.1}})
 

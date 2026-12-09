@@ -150,11 +150,13 @@ FORMER = {"cqr_pool": "group", "coverage": {"target": "series", "group_col": "au
     {"coverage": {"group_col": "auto", "min_scores_per_group": 30}, "cqr_pool": "group"},
     FORMER,
     {"quantiles": [0.05, 0.5, 0.95]},
-    {"coverage": {"backtest_scale_floor": True}},                                       # CQR, scale floored
-    {"method": "conformal", "coverage": {"backtest_scale_floor": True}},
-    {"method": "conformal", "coverage": {"target": "series_scale", "backtest_scale_floor": True}},
-    {"method": "conformal", "coverage": {"target": "group", "group_col": "auto", "backtest_scale_floor": True}},
-    {"cqr_score": "scaled", "coverage": {"backtest_scale_floor": True}},
+    {"coverage": {"backtest_scale_floor": 1.0}},                                       # CQR, scale floored
+    {"method": "conformal", "coverage": {"backtest_scale_floor": 1.0}},
+    {"method": "conformal", "coverage": {"target": "series_scale", "backtest_scale_floor": 1.0}},
+    {"method": "conformal", "coverage": {"target": "group", "group_col": "auto", "backtest_scale_floor": 1.0}},
+    {"cqr_score": "scaled", "coverage": {"backtest_scale_floor": 1.0}},
+    {"coverage": {"backtest_scale_floor": 0.5}},
+    {"method": "conformal", "coverage": {"backtest_scale_floor": 0.5}},
 ])
 def test_spark_matches_numpy(spark, overrides):
     ids, y, yhat, sigma, labels, native = _data()
@@ -193,7 +195,7 @@ def test_spark_matches_numpy_with_few_windows_and_infinite_ranks(spark):
     ids, y, yhat, sigma, labels, native = _data(n=6, w=2, h=3, seed=3)
     _compare(spark, ids, y, yhat, sigma, labels, native, _pi(cqr_pool="series"))
     _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal",
-                                                              coverage={"backtest_scale_floor": True}))
+                                                              coverage={"backtest_scale_floor": 1.0}))
     _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal"))
     _compare(spark, ids, y, yhat, sigma, labels, native, _pi(method="conformal", coverage=ABC_XYZ))
 
@@ -401,7 +403,7 @@ def test_spark_matches_numpy_with_many_windows(spark, overrides):
 def test_spark_single_window_adaptive_cqr(spark):
     ids, y, yhat, sigma, labels, native = _data(n=12, w=1, h=4, seed=6)
     _compare(spark, ids, y, yhat, sigma, labels, native, _pi())
-    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(coverage={"backtest_scale_floor": True}))
+    _compare(spark, ids, y, yhat, sigma, labels, native, _pi(coverage={"backtest_scale_floor": 1.0}))
 
 
 def test_spark_adaptive_cqr_ranks_each_request_once(spark, monkeypatch):
