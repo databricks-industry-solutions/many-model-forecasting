@@ -5,6 +5,7 @@ import mlflow
 from mlflow.models import ModelSignature, infer_signature
 from mlflow.types.schema import Schema, ColSpec
 from neuralforecast import NeuralForecast
+from neuralforecast.common._base_auto import BaseAuto
 from mmf_sa.models.abstract_model import ForecastingRegressor, MODEL_PIP_REQUIREMENTS
 from neuralforecast.auto import (
     RNN,
@@ -30,6 +31,9 @@ _logger = logging.getLogger(__name__)
 
 
 class NeuralFcForecaster(ForecastingRegressor):
+    # All record the training loss; only the models without hyperparameter tuning also validate on val_df (fit).
+    training_curves_supported = True
+
     def __init__(self, params):
         super().__init__(params)
         self.params = params
@@ -302,10 +306,67 @@ class NeuralFcForecaster(ForecastingRegressor):
                     m.trainer_kwargs["logger"] = False
                     m.trainer_kwargs["enable_checkpointing"] = False
 
-    def fit(self, x, y=None):
+    def _validation_size(self, x: pd.DataFrame, val_df: pd.DataFrame) -> int:
+        """
+        Number of time steps of val_df NeuralForecast can hold back as validation data when it trains on x and
+        val_df, or 0. NeuralForecast holds back the last val_size steps of every series, so this is only the same
+        training data as x alone when every series of x has a value at each date of val_df.
+        """
+        if val_df is None or val_df.empty:
+            return 0
+        group_id, date_col = self.params.group_id, self.params.date_col
+        size = val_df[date_col].nunique()
+        dates_per_series = val_df.groupby(group_id)[date_col].nunique()
+        if (size < self.params.prediction_length
+                or set(dates_per_series.index) != set(x[group_id].unique())
+                or (dates_per_series != size).any()):
+            _logger.warning(
+                f"{self.model_name()}: no validation loss curve, because not every series has a value at each of the "
+                f"{size} dates after the training data (or there are fewer than prediction_length="
+                f"{self.params.prediction_length}). The training loss curve is still recorded."
+            )
+            return 0
+        return int(size)
+
+    def _skip_sanity_check(self):
+        """
+        Turns off Lightning's sanity check, which scores two validation batches before training: the validation loss
+        curve then only holds scores of all of the validation data, every val_check_steps.
+        """
+        for m in self.model.models:
+            if hasattr(m, "trainer_kwargs"):
+                m.trainer_kwargs["num_sanity_val_steps"] = 0
+
+    def _loss_curves(self) -> dict:
+        """
+        The training (and validation) loss NeuralForecast recorded during the last fit. Steps count from 1, like the
+        validation steps; MLflow would also copy metrics of step 0 to the models logged after them in the run.
+        """
+        m = self.model.models[0]
+        if isinstance(m, BaseAuto):
+            m = m.model  # the model retrained with the best configuration, without validation data
+        curves = {"train_loss": [(int(step) + 1, float(loss)) for step, loss in m.train_trajectories]}
+        if m.valid_trajectories:
+            curves["val_loss"] = [(int(step), float(loss)) for step, loss in m.valid_trajectories]
+        return curves
+
+    def fit(self, x, y=None, record_curves: bool = False, val_df: pd.DataFrame = None):
+        """
+        Trains on x. With record_curves, records the loss curves in training_curves; with val_df too (the data after
+        x, which the model does not train on), NeuralForecast also scores val_df every val_check_steps.
+
+        The Auto models only record the training loss: they hold back the last window of x to tune, then retrain on
+        all of x, and holding back val_df too would tune and retrain them on it.
+        """
         if isinstance(self.model, NeuralForecast):
-            pdf = self.prepare_data(x)
+            tuned = isinstance(self.model.models[0], BaseAuto)
+            val_size = self._validation_size(x, val_df) if record_curves and not tuned else 0
             static_pdf = self.prepare_static_features(x)
+            if val_size:
+                # NeuralForecast trains on all but the last val_size steps of each series, i.e. on x, and scores those.
+                x = pd.concat([x, val_df])
+                self._skip_sanity_check()
+            pdf = self.prepare_data(x)
 
             dc = self._get_distributed_config()
             if dc is not None:
@@ -322,14 +383,15 @@ class NeuralFcForecaster(ForecastingRegressor):
                 )
                 self._disable_lightning_logger()
                 self.model.fit(
-                    df=sdf, static_df=static_sdf, distributed_config=dc,
+                    df=sdf, static_df=static_sdf, distributed_config=dc, val_size=val_size,
                 )
                 # After distributed fit, pin models to single GPU so that
                 # predict/forecast do not attempt DDP.
                 self._set_devices_for_local_inference()
             else:
                 self._disable_lightning_logger()
-                self.model.fit(df=pdf, static_df=static_pdf)
+                self.model.fit(df=pdf, static_df=static_pdf, val_size=val_size)
+            self.training_curves = self._loss_curves() if record_curves else {}
 
     def _has_future_covariates(self) -> bool:
         return bool(

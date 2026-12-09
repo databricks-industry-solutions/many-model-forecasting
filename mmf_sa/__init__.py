@@ -60,6 +60,7 @@ def run_forecast(
     conf: Union[str, Dict[str, Any], OmegaConf] = None,
     prediction_intervals: Dict[str, Any] = None,
     register_models: bool = True,
+    log_training_curves: bool = True,
 ) -> str:
 
     """
@@ -101,6 +102,7 @@ def run_forecast(
         conf (Union[str, Dict[str, Any], OmegaConf]): A configuration object.
         prediction_intervals (Dict[str, Any]): Prediction-interval settings, merged over the `prediction_intervals` block of the configuration (see the "Prediction Intervals" section of the README). E.g. {"enabled": True, "levels": [80, 95]}. Default is None, which keeps the configuration as is (disabled in the shipped configurations).
         register_models (bool): A boolean specifying whether to register the final global and foundation models in Unity Catalog under model_output. When False, the models are only logged to the MLflow experiment, model_output is not used, and scoring loads the final models from the experiment. Default is True.
+        log_training_curves (bool): A boolean specifying whether to log the loss curves of global models to their MLflow run: the training loss of the final and backtest models, and the loss of the backtest model on the backtest region, which it does not train on (validation loss). Supported by the MLForecast and NeuralForecast models; the NeuralForecast Auto models log only the training loss. Default is True.
 
     Returns:
     Dict[str, Union[int, str]]: A dictionary with an integer and a string as values.
@@ -187,6 +189,8 @@ def run_forecast(
         _conf["model_output"] = model_output
     if register_models is not None:
         _conf["register_models"] = register_models
+    if log_training_curves is not None:
+        _conf["log_training_curves"] = log_training_curves
     if data_quality_check is not None:
         _conf["data_quality_check"] = data_quality_check
     if static_features is not None:

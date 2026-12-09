@@ -11,6 +11,7 @@ import pandas as pd
 import numpy as np
 import cloudpickle
 import mlflow
+from mlflow.entities import Metric
 from mlflow.tracking import MlflowClient
 from omegaconf import OmegaConf
 from omegaconf.basecontainer import BaseContainer
@@ -101,6 +102,7 @@ class Forecaster:
         self.spark = spark
         self.serverless = bool(self.conf.get("serverless", False))
         self.register_models = bool(self.conf.get("register_models", True))
+        self.log_training_curves = bool(self.conf.get("log_training_curves", True))
         # URIs of the final models logged by this Forecaster's evaluation, by model name; scoring loads these.
         self.logged_model_uris = {}
         if experiment_id:
@@ -459,6 +461,36 @@ class Forecaster:
             )
             return empty_result
 
+    def fit_global_model(self, model: ForecastingRegressor, df: pd.DataFrame, val_df: pd.DataFrame = None):
+        """
+        Trains a global model on df. With log_training_curves, a model that supports it also records its loss curves;
+        with val_df (data after df, which the model does not train on), the loss on val_df too.
+        """
+        if self.log_training_curves and getattr(model, "training_curves_supported", False):
+            model.fit(df, record_curves=True, val_df=val_df)
+        else:
+            model.fit(df)
+
+    def log_loss_curves(self, model: ForecastingRegressor, role: str, run_id: str, model_id: str):
+        """
+        Logs the loss curves the model recorded in its last fit as metrics of the run, linked to its logged model:
+        <role>/train_loss and <role>/val_loss, one value per training step (boosting round for LightGBM).
+        role is "final" or "backtest", as in logged_model_tags.
+        """
+        curves = getattr(model, "training_curves", None)
+        if not curves:
+            return
+        timestamp = int(datetime.now().timestamp() * 1000)
+        metrics = [
+            Metric(key=f"{role}/{name}", value=value, timestamp=timestamp, step=step, model_id=model_id)
+            for name, points in curves.items() for step, value in points
+        ]
+        try:
+            MlflowClient().log_batch(run_id, metrics=metrics)
+        except Exception as err:
+            # The curves are a diagnostic: failing to log them must not fail the evaluation.
+            _logger.warning(f"Could not log the {role} loss curves of {model.params.get('name')}: {err}")
+
     def evaluate_global_model(self, model_conf):
         """
         Evaluate a global model using the provided model configuration. Trains and registers the model.
@@ -475,7 +507,7 @@ class Forecaster:
             # First, we train the model on the entire history (train_df, val_df).
             # Then, we log this model as our final model, and register it in Unity Catalog if register_models is set.
             final_model = self.model_registry.get_model(model_name)
-            final_model.fit(pd.concat([train_df, val_df]))
+            self.fit_global_model(final_model, pd.concat([train_df, val_df]))
             input_example = train_df[train_df[self.conf['group_id']] == train_df[self.conf['group_id']] \
                         .unique()[0]].sort_values(by=[self.conf['date_col']])
             model_info = final_model.register(
@@ -484,9 +516,11 @@ class Forecaster:
                 input_example=input_example,
                 tags=self.logged_model_tags(model_conf, "final"),
             )
-            # Next, we train the model only with train_df, log it as the backtest model and run detailed backtesting
+            self.log_loss_curves(final_model, "final", run.info.run_id, model_info.model_id)
+            # Next, we train the model only with train_df, log it as the backtest model and run detailed backtesting.
+            # The backtest region (val_df) is its validation data for the loss curves: it does not train on it.
             model = self.model_registry.get_model(model_name)
-            model.fit(pd.concat([train_df]))
+            self.fit_global_model(model, pd.concat([train_df]), val_df=val_df)
             backtest_model_info = model.register(
                 model=model,
                 registered_model_name=None,
@@ -494,6 +528,7 @@ class Forecaster:
                 name="backtest_model",
                 tags=self.logged_model_tags(model_conf, "backtest"),
             )
+            self.log_loss_curves(model, "backtest", run.info.run_id, backtest_model_info.model_id)
             mlflow.set_logged_model_tags(
                 model_info.model_id, {"mmf_backtest_model_id": backtest_model_info.model_id})
             mlflow.set_logged_model_tags(
