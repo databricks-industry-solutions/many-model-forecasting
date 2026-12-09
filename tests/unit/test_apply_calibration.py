@@ -5,9 +5,13 @@ Tests cover:
   scaled, native; clipping and uncrossing
 - Nested levels: wider intervals contain the narrower ones and the median, so quantiles never cross
 - A series whose forecast is missing gets null intervals
-- Fallback for series without calibration rows, and null bounds without a native band
+- Fallback for series without calibration rows (with their own scale or the median one), and null bounds without
+  a native band
 - output_format columns (quantile_map, lo_hi, both) and their names
 - The local scoring UDF with native quantiles, and statsforecast forecast() quantiles
+
+The bounds come from apply_joined_corrections, which scoring runs in mapInPandas, on forecasts joined with their
+calibration rows as Forecaster.wide_corrections joins them; the expected values are worked out by hand.
 """
 import numpy as np
 import pandas as pd
@@ -22,8 +26,6 @@ from mmf_sa.intervals.calibration_scoring import (
 )
 from mmf_sa.intervals.scoring import interval_columns
 from mmf_sa.models.statsforecast.StatsFcForecastingPipeline import StatsFcAutoETS
-
-from .calibration_reference import apply_calibration
 
 H = 3
 
@@ -47,8 +49,44 @@ def _forecasts(native=None):
     })
 
 
+def _joined(cal_rows, forecasts, levels):
+    """The wide correction columns that Forecaster.wide_corrections joins to the forecasts."""
+    out = forecasts.copy()
+    for j, lv in enumerate(sorted(levels)):
+        for field in CORRECTION_FIELDS:
+            values = []
+            for sid in out["uid"]:
+                g = (cal_rows[(cal_rows["uid"] == sid) & (cal_rows["level"] == float(lv))].sort_values("step")
+                     if len(cal_rows) else cal_rows)
+                if g.empty:
+                    values.append(None)
+                elif field in ("q_lo", "q_hi"):
+                    values.append(g[field].to_numpy())
+                else:
+                    values.append(g[field].iloc[0])
+            out[correction_column(j, field)] = values
+    return out
+
+
+def _fallback(method, score, levels=(80,), q_lo=-1.0, q_hi=2.0, sigma=0.5):
+    """Fallback corrections (median_corrections) whose median q per step is q_lo * step and q_hi * step."""
+    return median_corrections(pd.DataFrame([
+        {"level": float(lv), "step": step, "q_lo": q_lo * step, "q_hi": q_hi * step, "sigma": sigma, "method": method,
+         "score": score} for lv in levels for step in range(1, H + 1)]))
+
+
+def _apply(forecasts, cal_rows, levels, output_format="quantile_map", fallback=None):
+    """
+    apply_joined_corrections on the forecasts joined with their calibration rows (in calibration_output's columns),
+    with the rows' clip_lower, and fallback (none by default) for the series without rows.
+    """
+    clip = cal_rows["clip_lower"].dropna() if len(cal_rows) else pd.Series(dtype=float)
+    return apply_joined_corrections(_joined(cal_rows, forecasts, levels), "uid", "y", sorted(levels), output_format,
+                                    float(clip.iloc[0]) if len(clip) else None, fallback or {})
+
+
 def test_conformal_bounds():
-    out, stats = apply_calibration(_forecasts(), _cal_rows("conformal", "signed_normalized"), "uid", "y", [80])
+    out, stats = _apply(_forecasts(), _cal_rows("conformal", "signed_normalized"), [80])
     qa = out.loc[0, "y_quantiles"]
     # lo = yhat + 0.5 * (-1, -2, -3), clipped at 0; hi = yhat + 0.5 * (2, 4, 6)
     np.testing.assert_allclose(qa["0.1"], [0.5, 1.0, 1.5])
@@ -59,7 +97,7 @@ def test_conformal_bounds():
 
 
 def test_signed_score_is_not_scaled():
-    out, _ = apply_calibration(_forecasts(), _cal_rows("conformal", "signed"), "uid", "y", [80])
+    out, _ = _apply(_forecasts(), _cal_rows("conformal", "signed"), [80])
     np.testing.assert_allclose(out.loc[0, "y_quantiles"]["0.9"], [3.0, 6.0, 9.0])
 
 
@@ -70,8 +108,7 @@ def _native():
 
 
 def test_cqr_asymmetric_bounds():
-    out, _ = apply_calibration(_forecasts(_native()), _cal_rows("cqr", "asymmetric", q_lo=0.0, q_hi=1.0),
-                                   "uid", "y", [80])
+    out, _ = _apply(_forecasts(_native()), _cal_rows("cqr", "asymmetric", q_lo=0.0, q_hi=1.0), [80])
     qa = out.loc[0, "y_quantiles"]
     np.testing.assert_allclose(qa["0.1"], [0.5, 1.0, 2.0])        # lo - sigma * 0
     np.testing.assert_allclose(qa["0.9"], [2.5, 4.0, 5.5])        # hi + 0.5 * (1, 2, 3)
@@ -80,49 +117,46 @@ def test_cqr_asymmetric_bounds():
 
 
 def test_cqr_clips_the_native_band_first():
-    out, _ = apply_calibration(_forecasts(_native()), _cal_rows("cqr", "asymmetric", levels=(95,), q_lo=0.0, q_hi=0.0),
-                                   "uid", "y", [95])
+    out, _ = _apply(_forecasts(_native()), _cal_rows("cqr", "asymmetric", levels=(95,), q_lo=0.0, q_hi=0.0), [95])
     np.testing.assert_allclose(out.loc[0, "y_quantiles"]["0.025"], [0.0, 0.0, 1.0])
 
 
 def test_cqr_scaled_bounds():
-    out, _ = apply_calibration(_forecasts(_native()), _cal_rows("cqr", "scaled", q_lo=1.0, q_hi=1.0),
-                                   "uid", "y", [80])
+    out, _ = _apply(_forecasts(_native()), _cal_rows("cqr", "scaled", q_lo=1.0, q_hi=1.0), [80])
     half = np.array([0.75, 1.0, 1.0])
     yhat = np.array([1.0, 2.0, 3.0])
     np.testing.assert_allclose(out.loc[0, "y_quantiles"]["0.9"], yhat + half * [1, 2, 3])
 
 
 def test_native_method_passes_the_band():
-    out, _ = apply_calibration(_forecasts(_native()), _cal_rows("native", "native", q_lo=0, q_hi=0),
-                                   "uid", "y", [80])
+    out, _ = _apply(_forecasts(_native()), _cal_rows("native", "native", q_lo=0, q_hi=0), [80])
     np.testing.assert_allclose(out.loc[1, "y_quantiles"]["0.9"], [2.0, 3.0, 4.0])
 
 
 def test_crossed_bounds_are_uncrossed():
     rows = _cal_rows("conformal", "signed_normalized", q_lo=-1.0, q_hi=-1.0, sigma=1.0, clip=None)
     rows["clip_lower"] = np.nan
-    out, _ = apply_calibration(_forecasts(), rows, "uid", "y", [80])
+    out, _ = _apply(_forecasts(), rows, [80])
     qa = out.loc[1, "y_quantiles"]
     assert (np.array(qa["0.9"]) >= np.array(qa["0.1"])).all()
     assert min(qa["0.1"]) < 0  # no clipping without clip_lower
 
 
 def test_missing_series_uses_the_fallback():
-    out, stats = apply_calibration(_forecasts(), _cal_rows("conformal", "signed_normalized", series=("a",)),
-                                       "uid", "y", [80])
+    out, stats = _apply(_forecasts(), _cal_rows("conformal", "signed_normalized", series=("a",)), [80],
+                        fallback=_fallback("conformal", "signed_normalized"))
     assert stats == {"fallback": 1, "null": 0}
     np.testing.assert_allclose(out.loc[1, "y_quantiles"]["0.9"], np.array([0.2] * 3) + 0.5 * np.array([2, 4, 6]))
 
 
 def test_cqr_without_native_band_gives_null_bounds():
-    out, stats = apply_calibration(_forecasts(), _cal_rows("cqr", "asymmetric"), "uid", "y", [80], "both")
+    out, stats = _apply(_forecasts(), _cal_rows("cqr", "asymmetric"), [80], "both")
     assert stats["null"] == 2
     assert out["y_quantiles"].isna().all() and out["y_lo_80"].isna().all()
 
 
 def test_no_calibration_gives_null_columns():
-    out, _ = apply_calibration(_forecasts(), pd.DataFrame(), "uid", "y", [80], "both")
+    out, _ = _apply(_forecasts(), pd.DataFrame(), [80], "both")
     assert out["y_quantiles"].isna().all() and out["y_hi_80"].isna().all()
 
 
@@ -134,7 +168,7 @@ def test_no_calibration_gives_null_columns():
 def test_output_formats(fmt, columns):
     assert interval_columns("y", [80, 97.5], fmt) == columns
     rows = _cal_rows("conformal", "signed_normalized", levels=(80, 97.5))
-    out, _ = apply_calibration(_forecasts(), rows, "uid", "y", [80, 97.5], fmt)
+    out, _ = _apply(_forecasts(), rows, [80, 97.5], fmt)
     assert [c for c in out.columns if c.startswith("y_")] == columns
     if fmt != "quantile_map":
         np.testing.assert_allclose(out.loc[0, "y_hi_80"], out.loc[0, "y_hi_80"])
@@ -171,50 +205,28 @@ def test_local_scoring_udf(with_quantiles):
         assert list(fq) == ["0.1", "0.5", "0.9"] and len(fq["0.9"]) == 7
 
 
-def _joined(cal_rows, forecasts, levels):
-    """The wide correction columns that Forecaster.wide_corrections joins to the forecasts."""
-    out = forecasts.copy()
-    for j, lv in enumerate(sorted(levels)):
-        for field in CORRECTION_FIELDS:
-            values = []
-            for sid in out["uid"]:
-                g = cal_rows[(cal_rows["uid"] == sid) & (cal_rows["level"] == float(lv))].sort_values("step")
-                if g.empty:
-                    values.append(None)
-                elif field in ("q_lo", "q_hi"):
-                    values.append(g[field].to_numpy())
-                else:
-                    values.append(g[field].iloc[0])
-            out[correction_column(j, field)] = values
-    return out
-
-
-@pytest.mark.parametrize("method, score, native", [
-    ("conformal", "signed_normalized", None),
-    ("cqr", "asymmetric", "native"),
-    ("cqr", "scaled", "native"),
+@pytest.mark.parametrize("method, score, native, hi_a, hi_b", [
+    # yhat + sigma q_hi, with q_hi = step and sigma 0.5; yhat is (1, 2, 3) for "a", 0.2 for "b".
+    ("conformal", "signed_normalized", None, [1.5, 3.0, 4.5], [0.7, 1.2, 1.7]),
+    # hi + sigma q_hi: both series have the band hi = (2, 3, 4).
+    ("cqr", "asymmetric", "native", [2.5, 4.0, 5.5], [2.5, 4.0, 5.5]),
+    # yhat + q_hi (hi - lo) / 2, half-width (0.75, 1, 1); for "b", 0.95 is raised to the native median 1.
+    ("cqr", "scaled", "native", [1.75, 4.0, 6.0], [1.0, 2.2, 3.2]),
 ])
-def test_joined_corrections_match_reference(method, score, native):
+def test_both_formats_hold_the_same_bounds_at_every_level(method, score, native, hi_a, hi_b):
+    """Series "a" has rows at 80 and 95%; "b" has none and uses the fallback, here the same q and sigma."""
     rows = _cal_rows(method, score, series=("a",), levels=(80, 95), q_lo=0.5, q_hi=1.0)
     forecasts = _forecasts(_native() if native else None)
-    expected, stats = apply_calibration(forecasts, rows, "uid", "y", [80, 95], "both")
-    stats_rows = []
-    for lv, g in rows.groupby("level"):
-        for step, gs in g.groupby("step"):
-            stats_rows.append({"level": lv, "step": step, "q_lo": gs["q_lo"].median(), "q_hi": gs["q_hi"].median(),
-                               "sigma": g["sigma"].median(), "method": method, "score": score})
-    fallback = median_corrections(pd.DataFrame(stats_rows))
-    got, _ = apply_joined_corrections(_joined(rows, forecasts, [80, 95]), "uid", "y", [80, 95], "both",
-                                          0.0, fallback)
-    assert stats == {"fallback": 1, "null": 0}  # series "b" has no rows
-    assert list(got.columns) == list(expected.columns)
-    for c in ("y_lo_80", "y_hi_95"):
-        for a, b in zip(got[c], expected[c]):
-            np.testing.assert_allclose(a, b)
-    for a, b in zip(got["y_quantiles"], expected["y_quantiles"]):
-        assert a.keys() == b.keys()
-        for k in a:
-            np.testing.assert_allclose(a[k], b[k])
+    got, stats = _apply(forecasts, rows, [80, 95], "both",
+                        fallback=_fallback(method, score, levels=(80, 95), q_lo=0.5, q_hi=1.0))
+    assert stats == {"fallback": 1, "null": 0}
+    np.testing.assert_allclose(got.loc[0, "y_hi_80"], hi_a)
+    np.testing.assert_allclose(got.loc[1, "y_hi_80"], hi_b)
+    for _, r in got.iterrows():
+        q = r["y_quantiles"]
+        for lv, k_lo, k_hi in ((80, "0.1", "0.9"), (95, "0.025", "0.975")):
+            np.testing.assert_allclose(q[k_lo], r[f"y_lo_{lv}"])
+            np.testing.assert_allclose(q[k_hi], r[f"y_hi_{lv}"])
 
 
 @pytest.mark.parametrize("own, scale", [(50.0, 50.0), (None, 0.5), (float("nan"), 0.5), (0.0, 0.5)])
@@ -267,7 +279,7 @@ def test_scored_quantiles_never_cross_across_levels():
     # zero-heavy series: scoring widens the 95% interval to contain the 80% one.
     rows = pd.concat([_cal_rows("conformal", "signed_normalized", levels=(80,), q_lo=-2.0, q_hi=2.0),
                       _cal_rows("conformal", "signed_normalized", levels=(95,), q_lo=-1.0, q_hi=1.0)])
-    out, _ = apply_calibration(_forecasts(), rows, "uid", "y", [80, 95], output_format="both")
+    out, _ = _apply(_forecasts(), rows, [80, 95], output_format="both")
     for _, r in out.iterrows():
         q = r["y_quantiles"]
         cube = np.stack([q[k] for k in sorted(q, key=float)])
@@ -278,8 +290,7 @@ def test_scored_quantiles_never_cross_across_levels():
 
 def test_the_native_median_is_clipped_and_inside_the_band():
     native = {"0.1": [0.5, 1.0, 2.0], "0.9": [2.0, 3.0, 4.0], "0.5": [-1.0, 3.5, 3.0]}
-    out, _ = apply_calibration(_forecasts([native, native]), _cal_rows("cqr", "asymmetric", q_lo=0.0, q_hi=0.0),
-                               "uid", "y", [80])
+    out, _ = _apply(_forecasts([native, native]), _cal_rows("cqr", "asymmetric", q_lo=0.0, q_hi=0.0), [80])
     q = out.loc[0, "y_quantiles"]
     np.testing.assert_array_equal(q["0.5"], [0.0, 3.5, 3.0])  # clipped at clip_lower = 0
     np.testing.assert_array_equal(q["0.1"], [0.0, 1.0, 2.0])  # widened down to the clipped median
@@ -289,7 +300,7 @@ def test_the_native_median_is_clipped_and_inside_the_band():
 def test_a_missing_forecast_gets_null_intervals():
     forecasts = _forecasts()
     forecasts.at[1, "y"] = None
-    out, stats = apply_calibration(forecasts, _cal_rows("conformal", "signed_normalized"), "uid", "y", [80],
+    out, stats = _apply(forecasts, _cal_rows("conformal", "signed_normalized"), [80],
                                    output_format="both")
     assert out.loc[1, "y_quantiles"] is None and out.loc[1, "y_lo_80"] is None
     assert out.loc[0, "y_quantiles"] is not None and stats == {"fallback": 0, "null": 0}
