@@ -19,6 +19,7 @@ ready for forecasting.
 **On completion this skill produces** (used as preconditions by later skills):
 - `{catalog}.{schema}.{use_case}_train_data` — required by Skills 2, 3, 4
 - `{forecast_problem_brief}` — carried in conversation through Skills 2, 3, 4, 5
+- `{target_kind}` — `volume`, `rate`, `price` or `other`; carried in conversation, stored by Skill 2 in `{use_case}_pipeline_config`
 - Optional `{use_case}_scoring_data` if the user opts into dynamic future regressors
 
 ## Steps
@@ -88,6 +89,29 @@ AskUserQuestion:
 ```
 
 Store a normalized **3–6 line** summary as `{forecast_problem_brief}`. Carry it in the conversation through all downstream skills (reconfirm in Skill 2 if context is missing).
+
+Then record the kind of target as `{target_kind}`. Propose a value from the brief, and ask the user to confirm it in the
+same gate:
+
+| `{target_kind}` | The target is | Examples |
+|---|---|---|
+| `volume` | a quantity that adds up and is never negative | sales, orders, counts, demand, consumption |
+| `rate` | a share or a ratio, usually between 0 and 1 | occupancy, a percentage, a conversion rate |
+| `price` | a price or a cost per unit, which can be negative | electricity prices, unit costs |
+| `other` | anything else | temperatures, balances, indexes |
+
+```
+AskUserQuestion:
+  "From your brief, the target ({y_col} if known) looks like a {proposed_target_kind}.
+   Is that right?
+   (a) volume — sales, orders, counts, demand, consumption
+   (b) rate — occupancy, a percentage, a conversion rate
+   (c) price — a price or a cost per unit
+   (d) other"
+```
+
+Carry `{target_kind}` in the conversation with the brief. Skill 2 checks it against the data and stores it in
+`{use_case}_pipeline_config`. Skill 4 uses it to choose how the calibrated prediction intervals pool series (Step 3f).
 
 ### ⛔ STOP GATE — Step 0c: Confirm project folder
 
@@ -205,6 +229,7 @@ AskUserQuestion:
   "Based on the profiling above, here is my proposed setup:
 
    • Forecast brief: {forecast_problem_brief} (one-line check: does this still match your goal?)
+   • Target kind:   {target_kind}
    • Source table:  {catalog}.{schema}.{table_name}
    • unique_id:     {unique_id_col}   (series identifier)
    • ds:            {ds_col}          (timestamp/date column)
@@ -1240,6 +1265,7 @@ AskUserQuestion:
 
    Summary:
    • Forecast brief: {forecast_problem_brief}
+   • Target kind: {target_kind}
    • Training table: {catalog}.{schema}.{use_case}_train_data
    • Series count: {n_series}
    • Date range: {min_date} → {max_date}
@@ -1267,6 +1293,7 @@ AskUserQuestion:
 ## Outputs
 
 - A conversation-carried `**{forecast_problem_brief}`** (3–6 lines) for downstream skills and optional research scoping
+- A conversation-carried **`{target_kind}`** (`volume`, `rate`, `price` or `other`), checked and stored by Skill 2
 - A Delta table `<catalog>.<schema>.{use_case}_train_data` with columns `unique_id` (STRING), `ds` (DATE for D/W/M, TIMESTAMP for H), `y` (DOUBLE), plus any exogenous regressor columns. **When exogenous regressors are present, every row with a non-NULL `y` is guaranteed to have non-NULL covariate values** (Step 7d fills covariates on backfilled gap/trailing rows), so regressor-using local models like `StatsForecastAutoArima` do not hit `exog contains inf or nans` — this is what lets Skills 4/5 run with `data_quality_check=False`.
 - A Delta table `<catalog>.<schema>.{use_case}_cleaning_report` with columns: `unique_id`, `original_count`, `final_count`, `missing_filled`, `imputation_method`, `anomalies_capped`, `iqr_multiplier`, `excluded`, `exclusion_reason`
 - **(If dynamic future regressors)** A Delta table `<catalog>.<schema>.{use_case}_scoring_data` with columns `unique_id` (STRING), `ds` (DATE/TIMESTAMP — future dates only), all `static_features` columns (joined from `train_data`), plus all dynamic future regressor columns. Does NOT include `y` or `dynamic_historical_`* columns — `run_forecast` unions this with `train_data` via `allowMissingColumns=True`. This table is passed as `scoring_data` to `run_forecast` in Skill 4. **Reconciled with `train_data` in Step 8d** so it contains no series that were excluded from training — this guarantees no orphan (all-NULL-`y`) group reaches the pipeline, which is what allows Skills 4/5 to run with `data_quality_check=False`.
