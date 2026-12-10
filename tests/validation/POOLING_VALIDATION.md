@@ -192,6 +192,18 @@ another sign that the default conformal target runs narrow. Rerun with the curre
 run 295527382293539 on commit 389219a, same cluster): 7.2 minutes (430.6 s), row counts exact and no interval NULL,
 CrostonSBA 0.826 / 0.945 and AutoETS (CQR) 0.800 / 0.950.
 
+With the pool statistics bracketed by `percentile_approx` for groups above 1M scores (commit 7da2e5b, job run
+27832625373167, the default settings, including the backtest scale floor at 0.5):
+
+| Series | Cluster | `calibrate_intervals` | Calibration rows per model | Scoring rows per model, NULL intervals |
+|---|---|---|---|---|
+| 1M | 4 x i3.2xlarge | 8.2 minutes (489 s) | 14M (exact) | 1M, none |
+| 10M | 8 x i3.2xlarge | 31.6 minutes (1,898 s) | 140M (exact) | 10M, none |
+
+Ten times the series on twice the workers took 3.9 times as long. Held-out coverage is the same at both sizes:
+CrostonSBA 0.826 / 0.945, AutoETS (CQR) 0.800 / 0.950. The 1M run took 58 s longer than the rerun above, which
+sorted each group with `row_number()`: the brackets cost one more aggregate over the folded scores.
+
 **Implications for the plan.** Fix the default conformal target first and re-run these two datasets; then run the
 other datasets.
 

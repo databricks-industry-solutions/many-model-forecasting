@@ -596,8 +596,8 @@ corrections.
 
 Intermediate results are cached. Where DataFrames cannot be cached (serverless before environment version 5, or
 without the workspace preview that enables caching there), they are written to temporary tables `<prefix>_pi_tmp_*`
-instead, dropped at the end. 1M series x 2 models took 7.2 minutes on 4 x i3.2xlarge
-(`tests/validation/pi_scale_calibration.py`, run with the current defaults).
+instead, dropped at the end. With the default settings, 1M series x 2 models took 8.2 minutes on 4 x i3.2xlarge, and
+10M series x 2 models 32 minutes on 8 x i3.2xlarge (`tests/validation/pi_scale_calibration.py`; h = 7, 3 windows).
 
 ## Hierarchical Reconciliation
 
