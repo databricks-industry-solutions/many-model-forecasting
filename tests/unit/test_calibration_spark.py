@@ -296,14 +296,27 @@ def test_spark_drops_incomplete_series(spark):
     result.unpersist()
 
 
-def test_spark_drops_series_with_a_window_without_native_quantiles(spark):
-    """A CQR window without native quantiles is no zero-width band: its series leaves the calibration, and the other
-    series are calibrated as if it were not in the data."""
+_BAD_BANDS = {
+    "no map": lambda q: F.lit(None).cast("map<string,array<double>>"),
+    "a missing quantile": lambda q: F.map_filter(q, lambda k, v: k != "0.975"),
+    "a short array": lambda q: F.transform_values(q, lambda k, v: F.when(k == "0.9", F.slice(v, 1, 4)).otherwise(v)),
+    "a non-finite value": lambda q: F.transform_values(q, lambda k, v: F.when(
+        k == "0.1", F.concat(F.array(F.lit(float("nan"))), F.slice(v, 2, 4))).otherwise(v)),
+}
+
+
+@pytest.mark.parametrize("bad", list(_BAD_BANDS))
+def test_spark_drops_series_with_a_window_without_a_native_band(spark, bad):
+    """
+    A CQR window whose native band is missing or malformed (no map, a missing quantile, an array of the wrong length,
+    a non-finite value) is no zero-width band: its series leaves the calibration, as scoring would give it no bounds,
+    and the other series are calibrated as if it were not in the data.
+    """
     ids, y, yhat, sigma, labels, native = _data(seed=5)
     eval_sdf, feats = spark_frames(spark, ids, y, yhat, sigma, labels, native)
     first = (F.col("uid") == ids[0]) & (F.col("backtest_window_start_date") == F.lit("2024-01-01").cast("timestamp"))
-    eval_sdf = eval_sdf.withColumn("forecast_quantiles", F.when(first, F.lit(None).cast(
-        "map<string,array<double>>")).otherwise(F.col("forecast_quantiles")))
+    eval_sdf = eval_sdf.withColumn("forecast_quantiles", F.when(first, _BAD_BANDS[bad](F.col("forecast_quantiles")))
+                                   .otherwise(F.col("forecast_quantiles")))
     result, summary = cs.calibrate_model_spark(spark, eval_sdf, feats, "uid", "m", _pi(), 0.0,
                                                cs.Materializer(spark, "default.pi_tmp"))
     assert summary["dropped"] == 1

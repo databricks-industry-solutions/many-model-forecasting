@@ -146,8 +146,10 @@ def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: b
             backtest_window_start_date, forecast, actual, optionally forecast_quantiles).
         levels: Central levels whose native bands to extract.
         has_quantiles (bool): Whether native quantiles are read (else no lo/hi columns).
-        require_native (bool): Whether every window needs its native quantiles; a series with a window without
-            them is dropped, as an incomplete one, rather than given a zero-width band.
+        require_native (bool): Whether every window needs its native band at every level (CQR): a series with a
+            window whose quantile map is NULL, or lacks a level's quantile, or holds one of the wrong length or with a
+            non-finite value, is dropped, as an incomplete one, rather than scored on a zero-width band (scoring gives
+            such a forecast no bounds either). Otherwise those bounds fall back to the point forecast.
     Returns: (DataFrame, int, int, int, int): Rows (series, window, window_date, step, y, yhat, lo_<i>, hi_<i>),
         W, H, the number of series dropped, and the number kept.
     """
@@ -163,6 +165,11 @@ def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: b
     )
     if has_quantiles and require_native:
         valid = valid & F.col("forecast_quantiles").isNotNull()
+        for lv in levels:
+            for q in level_quantiles(lv):
+                # try_element_at: NULL for a missing key, also under ANSI mode, where element_at raises.
+                band = F.try_element_at("forecast_quantiles", F.lit(quantile_key(q)))
+                valid = valid & band.isNotNull() & (F.size(band) == h) & _all_finite(band)
     good = (kept.groupBy(series_col)
             .agg(F.count(F.lit(1)).alias("_n"), F.min(F.when(valid, 1).otherwise(0)).alias("_ok"))
             .filter((F.col("_n") == w) & (F.col("_ok") == 1)).select(series_col))
@@ -175,8 +182,8 @@ def long_backtest(eval_sdf: DataFrame, series_col: str, levels, has_quantiles: b
     if has_quantiles:
         for i, lv in enumerate(levels):
             k_lo, k_hi = (quantile_key(q) for q in level_quantiles(lv))
-            lo = F.coalesce(F.element_at("forecast_quantiles", k_lo), F.col("forecast"))
-            hi = F.coalesce(F.element_at("forecast_quantiles", k_hi), F.col("forecast"))
+            lo = F.coalesce(F.try_element_at("forecast_quantiles", F.lit(k_lo)), F.col("forecast"))
+            hi = F.coalesce(F.try_element_at("forecast_quantiles", F.lit(k_hi)), F.col("forecast"))
             same = (F.size(lo) == h) & (F.size(hi) == h)
             lo, hi = F.when(same, lo).otherwise(F.col("forecast")), F.when(same, hi).otherwise(F.col("forecast"))
             # Non-finite native values fall back to the point forecast.
