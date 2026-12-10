@@ -154,7 +154,8 @@ def test_foundation_evaluation_uses_the_logged_model_uri(
     assert ("input_example" in model.register_kwargs) == (framework == "FoundationForecast")
     [bt] = backtests
     assert bt["model_uri"] == "models:/m-fm" and bt["model_id"] == "m-fm"
-    assert no_tracking["metrics"] == [("smape", "m-fm")]
+    # The backtest (stubbed here) logs the metrics to the logged model, with write=True; nothing logs them again.
+    assert bt["write"] is True and no_tracking["metrics"] == []
     assert f.logged_model_uris == {"M": "models:/m-fm"}
 
 
