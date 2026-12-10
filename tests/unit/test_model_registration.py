@@ -90,6 +90,30 @@ def test_registered_model_name():
     assert _forecaster(False).registered_model_name(conf) is None
 
 
+class _CapturingForecaster:
+    captured = None
+
+    def __init__(self, conf, data_conf, spark, run_id):
+        type(self).captured = conf
+
+    def evaluate_score(self, evaluate, score):
+        return "run"
+
+
+@pytest.mark.parametrize("conf,kwargs,expected", [
+    (None, {}, True),                                                    # neither: Forecaster's default
+    ({"register_models": False}, {}, False),                             # the conf's value is kept
+    ({"register_models": False}, {"register_models": True}, True),       # the argument overrides it
+    (None, {"register_models": False}, False),
+])
+def test_run_forecast_register_models_keeps_the_conf_value(monkeypatch, conf, kwargs, expected):
+    import mmf_sa
+    monkeypatch.setattr(mmf_sa, "Forecaster", _CapturingForecaster)
+    mmf_sa.run_forecast(spark=None, train_data="catalog.schema.train", group_id="uid", date_col="ds", target="y",
+                        freq="D", prediction_length=7, backtest_length=14, stride=7, conf=conf, **kwargs)
+    assert bool(_CapturingForecaster.captured.get("register_models", True)) is expected
+
+
 @pytest.mark.parametrize("register_models,registered_name", [(True, "cat.sch.M_uc"), (False, None)])
 def test_global_evaluation_logs_final_and_backtest_models(monkeypatch, no_tracking, register_models, registered_name):
     f = _forecaster(register_models)
