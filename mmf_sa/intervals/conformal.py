@@ -186,6 +186,10 @@ def wis_weights(levels):
     Weights of the weighted interval score (Bracher et al., 2021), a quantile-based approximation of CRPS:
     wis = (w_ae * scaled_ae + sum_k w_k * msis_k) / d, with w_ae = 0.5, w_k = alpha_k / 2, alpha_k = 1 - L_k / 100
     and d = K + 0.5 for K levels. The numpy wis_from_metrics and the Spark combined_wis (calibrator) both use them.
+    The point term is the point forecast's error |y - yhat| (scaled_ae), where Bracher et al. use the median's
+    |y - median|: the term is the same for a model's calibrated and native bands, so the two compare fairly, and it
+    exists for models without a native median. The values are therefore not comparable with published WIS, except
+    for models whose point forecast is their median.
     Returns: (w_ae, {level: w_k}, d).
     """
     return 0.5, {lv: (1 - lv / 100) / 2 for lv in levels}, len(levels) + 0.5

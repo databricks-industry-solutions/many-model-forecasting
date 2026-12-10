@@ -220,6 +220,7 @@ the coverage of the models' own bands from Step 2b (`native_coverage_<L>` here).
 actuals below the lower and above the upper bound (`coverage + miss_lo + miss_hi = 1`): when coverage falls short,
 the larger one shows which tail misses. `msis_<L>` is the interval score scaled by the series' seasonal-naive error,
 and `wis` the weighted interval score over all levels; lower is better at equal coverage, so compare models on `wis`.
+Its point term uses the point forecast, not the median, so do not compare `wis` with published WIS values.
 `native_wis` exists only when a model has quantiles for every level. Under `separate_job`, run the queries
 again on the `{use_case}_nf_*` tables.
 

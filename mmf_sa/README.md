@@ -528,7 +528,7 @@ W - 1 windows, so the metrics are out of sample (they need W >= 2).
 | `msis_<L>` | Interval score (width + 2/alpha x the misses' distances), scaled by sigma_i; lower is better at equal coverage |
 | `width_<L>` | Mean width, scaled by sigma_i |
 | `scaled_ae` | Mean absolute error of the point forecast, scaled by sigma_i |
-| `wis` | Weighted interval score over all levels and the point forecast, a quantile-based approximation of CRPS |
+| `wis` | Weighted interval score over all levels and the point forecast, a quantile-based approximation of CRPS. Its point term is \|y - yhat\| of the point forecast, where Bracher et al. (2021) use \|y - median\|: it is the same for the calibrated and the native bands of a model, and exists without a native median, but the values compare with published WIS only for models whose point forecast is their median |
 | `native_*` | The same for the uncorrected native band |
 
 #### Settings and defaults
