@@ -490,8 +490,12 @@ class MLForecastBase(ForecastingRegressor):
 
     # -- MLflow registration --
 
-    def register(self, model, registered_model_name: str, input_example, name: str = "model", tags: dict = None):
-        """Log this pipeline as an MLflow pyfunc; registered to UC when registered_model_name is set."""
+    def register(self, model, registered_model_name: str, input_example, name: str = "model", tags: dict = None,
+                 log_params: bool = True):
+        """
+        Log this pipeline as an MLflow pyfunc; registered to UC when registered_model_name is set. log_params=False
+        skips logging the model's params to the run, e.g. for a second model of the same run (the backtest model).
+        """
         pipeline = MLForecastModel(model)
         input_schema = infer_signature(model_input=input_example).inputs
         output_schema = Schema(
@@ -510,7 +514,8 @@ class MLForecastBase(ForecastingRegressor):
             pip_requirements=MODEL_PIP_REQUIREMENTS["mlforecast"],
             tags=tags,
         )
-        mlflow.log_params(self._loggable_params())
+        if log_params:
+            mlflow.log_params(self._loggable_params())
         if registered_model_name:
             print(f"Model registered: {registered_model_name}")
         return model_info

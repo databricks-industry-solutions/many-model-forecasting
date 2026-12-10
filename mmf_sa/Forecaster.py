@@ -493,6 +493,7 @@ class Forecaster:
                 input_example=input_example,
                 name="backtest_model",
                 tags=self.logged_model_tags(model_conf, "backtest"),
+                log_params=False,  # the final model, logged to the same run, already logged them
             )
             mlflow.set_logged_model_tags(
                 model_info.model_id, {"mmf_backtest_model_id": backtest_model_info.model_id})

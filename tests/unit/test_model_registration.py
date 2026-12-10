@@ -129,6 +129,8 @@ def test_global_evaluation_logs_final_and_backtest_models(monkeypatch, no_tracki
     assert backtest.register_kwargs["registered_model_name"] is None
     assert backtest.register_kwargs["name"] == "backtest_model"
     assert backtest.register_kwargs["tags"]["mmf_model_role"] == "backtest"
+    # The run's params are logged once, with the final model.
+    assert final.register_kwargs.get("log_params", True) is True and backtest.register_kwargs["log_params"] is False
     assert no_tracking["logged_model_tags"] == [
         ("m-final", {"mmf_backtest_model_id": "m-backtest"}), ("m-backtest", {"mmf_final_model_id": "m-final"})]
     [bt] = backtests
