@@ -213,6 +213,19 @@ def test_a_pooled_tail_near_zero_with_a_step_of_the_other_sign_keeps_the_interva
     assert np.abs(r["q_lo"]).max() < 3.0 and np.abs(r["q_hi"]).max() < 3.0
 
 
+@pytest.mark.parametrize("n_series, flagged", [(30, False), (4, True)])
+def test_infinite_bound_only_when_the_pool_tail_is_clipped_too(n_series, flagged):
+    """
+    The default series target, W = 3 and H = 7: every series' own 95% rank over its 21 scores is clipped (39 needed).
+    30 series give the pool 90 scores per step, a finite tail: no series is flagged. 4 series give it 12: all are.
+    """
+    rng = np.random.default_rng(15)
+    e = rng.normal(0, 1, (n_series, 3, 7))
+    r = fit(e, np.zeros_like(e), np.ones(n_series), _pi(method="conformal", levels=[95]))[95]
+    assert r["target"] == "series"
+    np.testing.assert_array_equal(r["infinite"], np.full(n_series, flagged))
+
+
 def test_leave_one_window_out_metrics(cubes):
     y, yhat, sigma, labels, _ = cubes
     pi = _pi(coverage={"target": "group", "group_col": "auto"})
@@ -336,7 +349,9 @@ def test_auto_pools_the_horizon_below_the_windows_the_widest_level_needs():
                                labels=labels)
     pooled = fit(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": True}),
                              labels=labels)
-    assert not auto[95]["infinite"].any() and per_step[95]["infinite"].all()
+    # Per step, each series' own 95% rank (20 scores) is clipped, but not its pool's (240 scores): no flag either way.
+    assert not auto[95]["infinite"].any() and not per_step[95]["infinite"].any()
+    assert not np.array_equal(per_step[95]["q_hi"], auto[95]["q_hi"])
     for lv in (80, 95):
         np.testing.assert_array_equal(auto[lv]["q_hi"], pooled[lv]["q_hi"])
 

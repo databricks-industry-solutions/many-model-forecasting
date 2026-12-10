@@ -425,7 +425,10 @@ def fit_from_statistics(plan: dict, level: float, cubes: dict, pools: np.ndarray
             s_lo, s_hi, s_inf = tail_quantiles(e.transpose(1, 0, 2), level)
             q_lo = lam * s_lo + (1 - lam) * g_lo
             q_hi = lam * s_hi + (1 - lam) * g_hi
-        return q_lo, q_hi, np.full(n, bool(s_inf))
+        # A series' own tail is clipped whenever its scores are too few (W x H < 39 at 95%), which every series shares;
+        # its interval is flagged only when the pool's tail, which carries 1 - lambda of the weight, is clipped too
+        # (as CQR and series_scale do).
+        return q_lo, q_hi, bool(s_inf) & (inf_lo | inf_hi)
     score = {"symmetric": "sym", "scaled": "scl"}.get(plan["score"])
     first = next(iter(cubes.values()))
     _, w, h = first.shape

@@ -93,7 +93,9 @@ def test_series_shrinkage_limits(scores):
     p_lo, p_hi, inf = _fit(scores, 80, labels, target="series", group_col="auto", pool_horizon=False)
     assert p_lo.shape == p_hi.shape == (40, 5)
     assert (p_lo <= p_hi).all()
-    assert inf.all()  # 6 windows are not enough for a finite 80% per-series bound
+    # 6 windows are not enough for a finite 80% per-series rank, but each group's tail (120 scores per step) is
+    # finite: no series is flagged.
+    assert not inf.any()
 
 
 def test_marginal_equals_group_with_one_label(scores):

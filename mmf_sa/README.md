@@ -481,6 +481,8 @@ no usable history uses the median scale.
   and the ratio clipped at 0, so that a pooled tail near zero or a step of the other sign cannot blow up or invert it.
   Residual tails grow roughly in proportion with the horizon, which a ratio follows; CQR adds its profile instead
   (its scores are corrections near zero). See `tests/validation/POOLING_VALIDATION.md`, "Step profile".
+  A series' own rank is clipped whenever it has too few scores (W x H < 39 at 95%, e.g. W = 3 and H = 7); its
+  interval is flagged `infinite_bound` only when its pool's tail is clipped too.
 - **Bounds.** yhat + sigma_i q_lo and yhat + sigma_i q_hi.
 - **Other targets.** `marginal` and `group` use the pool's quantiles without per-series shrinkage. `series_scale`
   shrinks a scale estimate of each series instead of its tail quantiles: scores are divided by
