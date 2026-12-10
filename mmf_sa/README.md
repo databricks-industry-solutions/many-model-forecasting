@@ -594,9 +594,10 @@ corrections.
   `group_col` is "auto" or names one of them, and are NULL in `calibration_output` otherwise. The Syntetos-Boylan
   class needs no ranking and is always computed.
 
-On serverless, where DataFrames cannot be cached, intermediate results are written to temporary tables
-`<prefix>_pi_tmp_*`, dropped at the end. 1M series x 2 models took 7.8 minutes on 4 x i3.2xlarge
-(`tests/validation/pi_scale_calibration.py`).
+Intermediate results are cached. Where DataFrames cannot be cached (serverless before environment version 5, or
+without the workspace preview that enables caching there), they are written to temporary tables `<prefix>_pi_tmp_*`
+instead, dropped at the end. 1M series x 2 models took 7.2 minutes on 4 x i3.2xlarge
+(`tests/validation/pi_scale_calibration.py`, run with the current defaults).
 
 ## Hierarchical Reconciliation
 
