@@ -477,6 +477,34 @@ def test_a_model_without_forecasts_in_scoring_output_is_an_error(spark_session, 
     assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
 
 
+def test_latest_runs_takes_the_metric_of_the_latest_append_of_a_run(spark_session):
+    """
+    run-a was first written with mape, then re-run under the same run_id with rmse only: its metric_name must be rmse,
+    from its latest append. min(metric_name) over the whole run gave mape, which matches no row at the latest run_date,
+    so the model had no series to calibrate. run-b, older, is not chosen; run_ids picks it.
+    """
+    view = f"pi_runs_{uuid.uuid4().hex[:8]}"
+    rows = [("A", "run-a", datetime(2024, 1, 1), "mape"), ("A", "run-a", datetime(2024, 2, 1), "rmse"),
+            ("A", "run-b", datetime(2023, 12, 1), "rmse"), ("B", "run-c", datetime(2024, 1, 5), "smape"),
+            ("B", "run-c", datetime(2024, 1, 5), "rmse")]
+    spark_session.createDataFrame(rows, "model string, run_id string, run_date timestamp, metric_name string") \
+        .createOrReplaceTempView(view)
+
+    def runs(run_ids=None):
+        pi = resolve_prediction_intervals_conf({})
+        conf = OmegaConf.create({"evaluation_output": view, "models": None, "run_ids": run_ids,
+                                 "prediction_intervals": pi})
+        return IntervalCalibrator(spark_session, conf, train_data=pd.DataFrame()).latest_runs()
+
+    try:
+        got = runs()
+        assert got["A"] == {"run_id": "run-a", "run_date": datetime(2024, 2, 1), "metric_name": "rmse"}
+        assert got["B"]["metric_name"] == "rmse"  # one append with two metrics: the first by name
+        assert runs({"A": "run-b"})["A"] == {"run_id": "run-b", "run_date": datetime(2023, 12, 1), "metric_name": "rmse"}
+    finally:
+        spark_session.catalog.dropTempView(view)
+
+
 def test_a_single_backtest_window_warns_that_no_interval_metrics_are_written(spark_session, monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         out = _two_models(spark_session, monkeypatch, windows={"A": 1}).run()

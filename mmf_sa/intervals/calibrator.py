@@ -14,10 +14,9 @@ from omegaconf import DictConfig, OmegaConf
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import (
     abs as abs_, array_contains, array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
-    min, round as round_, row_number, struct, sum as sum_, to_timestamp, when,
+    min, round as round_, struct, sum as sum_, to_timestamp, when,
 )
 from pyspark.sql.types import ArrayType, DoubleType, MapType, StringType, StructField, StructType, TimestampType
-from pyspark.sql.window import Window
 
 from mmf_sa.exceptions import ConfigurationError
 from mmf_sa.intervals import spark as calibration_spark
@@ -105,15 +104,23 @@ class IntervalCalibrator:
         models, run_ids = self.settings.models, self.settings.run_ids or {}
         if models:
             ev = ev.filter(col("model").isin(list(models)))
-        runs = ev.groupBy("model", "run_id").agg(max("run_date").alias("run_date"),
-                                                 min("metric_name").alias("metric_name"))
-        rank = row_number().over(Window.partitionBy("model").orderBy(col("run_date").desc(), col("run_id").desc()))
+        # One row per append (model, run_id, run_date): the metric_name is taken from the latest append of a run, so
+        # that a re-run with another metric does not pair its run_date with an older append's metric.
+        appends = ev.groupBy("model", "run_id", "run_date").agg(min("metric_name").alias("metric_name")).collect()
+        runs = {}
+        for r in appends:
+            key = (r["model"], r["run_id"])
+            if key not in runs or r["run_date"] > runs[key]["run_date"]:
+                runs[key] = {"run_id": r["run_id"], "run_date": r["run_date"], "metric_name": r["metric_name"]}
         chosen = {}
-        for r in runs.withColumn("_rank", rank).collect():
-            wanted = run_ids.get(r["model"])
-            if (wanted is None and r["_rank"] == 1) or (wanted is not None and r["run_id"] == wanted):
-                chosen[r["model"]] = {"run_id": r["run_id"], "run_date": r["run_date"],
-                                      "metric_name": r["metric_name"]}
+        for (model, run_id), run in runs.items():
+            wanted = run_ids.get(model)
+            if wanted is not None:
+                if run_id == wanted:
+                    chosen[model] = run
+            elif model not in chosen or (run["run_date"], run_id) > (chosen[model]["run_date"],
+                                                                      chosen[model]["run_id"]):
+                chosen[model] = run
         missing = sorted((set(models or []) | set(run_ids)) - set(chosen))
         if missing:
             _logger.warning(f"No backtest rows in {self.settings.evaluation_output} for {', '.join(missing)}; "
