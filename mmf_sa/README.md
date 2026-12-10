@@ -460,9 +460,11 @@ leave-one-window-out metrics, which leave their held-out window out of it. The m
 that they compare across models. See `tests/validation/POOLING_VALIDATION.md`, "Backtest scale floor".
 
 A forecast series without calibration rows (dropped from the calibration for incomplete or non-finite backtest windows,
-or absent from the backtest) gets the model's median correction per level and step, which is in units of sigma, times
-its own scale: from its backtest history if it has one, else over its last points of `train_data`. Only a series with
-no usable history uses the median scale.
+or absent from the backtest) gets the model's median correction per level and step, which is in units of the
+calibrated scale, times its own scale. A series dropped from the calibration takes the scale of its history before the
+backtest, floored as the calibrated series' are at `backtest_scale_floor` times its backtest MAE (over its finite
+steps). A series absent from the backtest takes the scale of its last points of `train_data`, which no backtest error
+can floor. Only a series with no usable history uses the median scale.
 
 #### Conformal intervals (models without native intervals)
 

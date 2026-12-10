@@ -229,43 +229,56 @@ def test_a_scale_of_one_when_no_series_has_a_positive_scale(spark):
 
 def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark):
     """
-    The fallback correction (the model's median q, in units of sigma) uses each series' own scale: "big" (backtest
-    rows, dropped from the calibration) has sigma 100 in the features; "new" (no backtest rows) has its scale
-    computed from train_data; "nohist" (no training rows) uses the median sigma of the calibrated series.
+    The fallback correction (the model's median q, in units of the calibrated scale) uses each series' own scale,
+    floored as the calibrated ones are (backtest_scale_floor 0.5 x its backtest MAE):
+    - "big" (backtest rows, dropped from the calibration): sigma 100 in the features, backtest MAE 40: 100;
+    - "rough" (likewise): sigma 10, backtest MAE 60 over its finite steps (one is NaN): 0.5 x 60 = 30;
+    - "new" (no backtest rows): its scale computed from train_data, not floored;
+    - "nohist" (no training rows): the median sigma of the calibrated series.
     """
     uid = uuid.uuid4().hex[:8]
-    sc_view, prefix = f"pi_fb_sc_{uid}", f"default.pi_fb_{uid}"
+    sc_view, ev_view, prefix = f"pi_fb_sc_{uid}", f"pi_fb_ev_{uid}", f"default.pi_fb_{uid}"
     calibrated = ["s0", "s1", "s2", "s3"]
-    run = {"run_id": "r", "run_date": datetime(2024, 4, 1)}
+    run = {"run_id": "r", "run_date": datetime(2024, 4, 1), "metric_name": "rmse"}
     ds = datetime(2024, 4, 8)
-    sc = [(sid, ds, [10.0, 10.0, 10.0], "M", "r", run["run_date"]) for sid in calibrated + ["big", "new", "nohist"]]
+    sc = [(sid, ds, [10.0, 10.0, 10.0], "M", "r", run["run_date"])
+          for sid in calibrated + ["big", "rough", "new", "nohist"]]
     spark.createDataFrame(sc, "unique_id string, ds timestamp, y array<double>, model string, run_id string, "
                               "run_date timestamp").createOrReplaceTempView(sc_view)
+    ev = [(sid, "M", "r", run["run_date"], "rmse", datetime(2024, 3, d), f, a)
+          for sid, f, a in (("big", [10.0, 10.0, 10.0], [50.0, 50.0, 50.0]),
+                            ("rough", [10.0, 10.0, 10.0], [70.0, float("nan"), -50.0])) for d in (1, 8)]
+    spark.createDataFrame(ev, "unique_id string, model string, run_id string, run_date timestamp, metric_name string, "
+                              "backtest_window_start_date timestamp, forecast array<double>, actual array<double>") \
+        .createOrReplaceTempView(ev_view)
     cal = spark.createDataFrame(pd.DataFrame([
         {"unique_id": sid, "level": 80.0, "step": step, "q_lo": -1.0, "q_hi": 1.0, "sigma": 1.0, "method": "conformal",
          "score": "signed_normalized", "clip_lower": None} for sid in calibrated for step in (1, 2, 3)]),
         "unique_id string, level double, step int, q_lo double, q_hi double, sigma double, method string, "
         "score string, clip_lower double")
-    features = spark.createDataFrame(pd.DataFrame({"unique_id": calibrated + ["big"], "sigma": [1.0] * 4 + [100.0]}))
+    features = spark.createDataFrame(pd.DataFrame({"unique_id": calibrated + ["big", "rough"],
+                                                   "sigma": [1.0] * 4 + [100.0, 10.0]}))
     train = _train(n_series=1).assign(unique_id="new")
     train["y"] = train["y"] * 100
     pi = resolve_prediction_intervals_conf({"levels": [80], "output_format": "lo_hi"})
     settings = OmegaConf.create({"group_id": "unique_id", "date_col": "ds", "target": "y", "freq": "D",
-                                 "scoring_output": sc_view, "output_prefix": prefix, "prediction_intervals": pi})
+                                 "scoring_output": sc_view, "evaluation_output": ev_view, "output_prefix": prefix,
+                                 "prediction_intervals": pi})
     try:
         calibrator = IntervalCalibrator(spark, settings, train_data=train)
         rows, _ = calibrator.scoring_intervals("M", run, cal, features, calibrator.materializer())
         out = rows.toPandas().set_index("unique_id")
-        assert len(out) == 7
+        assert len(out) == 8
         # Its seasonal-naive MAE over its history (98 days, within the 365 read), floored at 0.03 x its level.
         hist = train["y"].to_numpy()
         new_sigma = np.hypot(np.abs(hist[7:] - hist[:-7]).mean(), pi.coverage.scale_floor * np.abs(hist).mean())
         assert new_sigma > 50  # about 100 times the scale of the calibrated series
-        for sid, sigma in [("s0", 1.0), ("big", 100.0), ("new", new_sigma), ("nohist", 1.0)]:
+        for sid, sigma in [("s0", 1.0), ("big", 100.0), ("rough", 30.0), ("new", new_sigma), ("nohist", 1.0)]:
             np.testing.assert_allclose(out.loc[sid, "y_lo_80"], [10.0 - sigma] * 3, rtol=1e-12, err_msg=sid)
             np.testing.assert_allclose(out.loc[sid, "y_hi_80"], [10.0 + sigma] * 3, rtol=1e-12, err_msg=sid)
     finally:
         spark.catalog.dropTempView(sc_view)
+        spark.catalog.dropTempView(ev_view)
 
 
 def _volume_warnings(spark, caplog, transform, **coverage):

@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from omegaconf import DictConfig, OmegaConf
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import (
-    abs as abs_, array_contains, array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
+    abs as abs_, array_contains, array_sort, arrays_zip, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, greatest, isnan, lit, map_keys, max,
     min, round as round_, struct, sum as sum_, to_timestamp, when,
 )
 from pyspark.sql.types import ArrayType, DoubleType, MapType, StringType, StructField, StructType, TimestampType
@@ -209,13 +209,26 @@ class IntervalCalibrator:
         return train.select(col(gid).cast(StringType()).alias(gid), to_timestamp(col(date_col)).alias(date_col),
                             col(target).cast(DoubleType()).alias(target), *extra_cols)
 
-    def fallback_scales(self, ids: DataFrame, features: DataFrame) -> DataFrame:
+    def backtest_mae(self, model: str, run: dict, ids: DataFrame) -> DataFrame:
+        """The mean |y - yhat| of each series of ids over the finite steps of its backtest rows in the run (_bt_mae)."""
+        gid = self.settings.group_id
+        rows = self.backtest_rows(model, run).join(ids, on=gid, how="left_semi")
+        pairs = rows.select(gid, explode(arrays_zip(col("forecast"), col("actual"))).alias("_p"))
+        err = abs_(col("_p.actual") - col("_p.forecast"))
+        return pairs.filter(calibration_spark._finite(err)).groupBy(gid).agg(avg(err).alias("_bt_mae"))
+
+    def fallback_scales(self, ids: DataFrame, features: DataFrame, model: str = None, run: dict = None) -> DataFrame:
         """
-        Own scale (FALLBACK_SIGMA_COLUMN) of series without calibration rows, for their fallback corrections: the sigma
-        of features for series with backtest rows that were dropped from the calibration, else the seasonal-naive
-        scale over the last FEATURE_PERIODS points of train_data, as calibration_features computes it. These series
-        are not classified, so that they cannot change the classes, and the pools, of the calibrated ones. Series
-        without a positive scale are left out: they use the median sigma of the fallback corrections.
+        Own scale (FALLBACK_SIGMA_COLUMN) of series without calibration rows, for their fallback corrections, in the
+        units of the calibrated scale that the median corrections are in:
+        - series with backtest rows that were dropped from the calibration: the sigma of features, floored as the
+          calibrated series' are, at coverage.backtest_scale_floor (c) times the series' mean |y - yhat| over its
+          backtest rows (its finite steps; given model and run);
+        - series without backtest rows: the seasonal-naive scale over the last FEATURE_PERIODS points of train_data,
+          as calibration_features computes it. They have no backtest error, so their scale is not floored by it.
+        These series are not classified, so that they cannot change the classes, and the pools, of the calibrated ones.
+        Series without a positive scale are left out: they use the median sigma of the fallback corrections, which is
+        the calibrated (floored) one.
         Parameters:
             ids (DataFrame): Series ids (string) without calibration rows.
             features (DataFrame): The features of calibration_features.
@@ -223,6 +236,13 @@ class IntervalCalibrator:
         gid, date_col, target, freq = (self.settings.group_id, self.settings.date_col, self.settings.target,
                                        self.settings.freq)
         own = ids.join(features.select(gid, col("sigma").alias(FALLBACK_SIGMA_COLUMN)), on=gid, how="inner")
+        floor = float(self.pi.coverage.backtest_scale_floor)
+        if floor > 0 and model is not None:
+            s = col(FALLBACK_SIGMA_COLUMN)
+            own = (own.join(self.backtest_mae(model, run, own.select(gid)), on=gid, how="left")
+                   .withColumn(FALLBACK_SIGMA_COLUMN, when(col("_bt_mae").isNotNull(),
+                                                           greatest(s, lit(floor) * col("_bt_mae"))).otherwise(s))
+                   .drop("_bt_mae"))
         rest = ids.join(features.select(gid), on=gid, how="left_anti")
         train = self.feature_train(self.train()).join(rest, on=gid, how="left_semi")
         # No backtest window: the history is the series' last FEATURE_PERIODS points.
@@ -603,7 +623,7 @@ class IntervalCalibrator:
         joined = sdf.join(wide, on=gid, how="left")
         scales = None
         if n_missing:
-            scales = materializer.cache(self.fallback_scales(missing, features))
+            scales = materializer.cache(self.fallback_scales(missing, features, model, run))
             n_scaled = scales.count()
             _logger.warning(f"{model}: {n_missing} series without calibration rows use the model's median correction "
                             f"with their own scale; {n_missing - n_scaled} of them, without a usable history, with "
