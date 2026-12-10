@@ -486,7 +486,13 @@ def _bracketed_statistics(spark: SparkSession, scored: DataFrame, keys: list, ta
     return found, missed
 
 
-def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict) -> dict:
+def group_counts(scored: DataFrame) -> pd.DataFrame:
+    """The number of scores of each (fold, pool, step) group of folded rows, in one aggregate (small: pools x steps
+    x folds). It does not depend on the score column, so every request and pass over the same rows can share it."""
+    return scored.groupBy("fold", "pool", "step").agg(F.count(F.lit(1)).alias("_count")).toPandas()
+
+
+def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict, counts: pd.DataFrame = None) -> dict:
     """
     Exact pool order statistics of every fold, at the conformal ranks of each (fold, pool, step) group of scores.
     Groups of up to EXACT_GROUP_MAX scores are ranked with row_number; larger ones (one pool of many series) are
@@ -494,16 +500,19 @@ def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict) -> d
     Parameters:
         scored (DataFrame): Folded rows with fold, pool, step and the score columns.
         requests (dict): fold -> list of (score, q, upper, steps_pooled) requests.
+        counts (pd.DataFrame): group_counts(scored), if already computed; the steps-pooled counts are their sums.
     Returns: dict fold -> {(pool, step, request): (value, infinite)}, step 0 for steps-pooled requests.
     """
     out = {fold: {} for fold in requests}
+    if counts is None:
+        counts = group_counts(scored)
     by_id = {repr(r): r for reqs in requests.values() for r in reqs}
     groups = sorted({(r[0], r[3]) for reqs in requests.values() for r in reqs})
     for score, pooled in groups:
         keys = ["fold", "pool"] + ([] if pooled else ["step"])
-        counts = scored.groupBy(*keys).agg(F.count(F.lit(1)).alias("_count")).toPandas()
+        by_keys = counts.groupby(keys, as_index=False)["_count"].sum() if pooled else counts
         targets = []
-        for rec in counts.to_dict("records"):
+        for rec in by_keys.to_dict("records"):
             for req in requests.get(int(rec["fold"]), []):
                 if (req[0], req[3]) != (score, pooled):
                     continue
@@ -750,12 +759,13 @@ def _band_statistics(spark: SparkSession, long: DataFrame, series_col: str, plan
                     f: stat_requests(plan, lv, "main", m_lo.get((lv, f))) for f in folds})
                 continue
             lower_reqs = stat_requests(plan, lv, "lower")
-            lower = pool_statistics(spark, scored, {f: lower_reqs for f in folds})
+            counts = group_counts(scored)  # shared by both passes
+            lower = pool_statistics(spark, scored, {f: lower_reqs for f in folds}, counts)
             m_lo.update(lower_miss_rates(long, series_col, plan, lv, i, w, h, clip_lower, lower))
             # The main pass repeats the lower-tail requests: only the upper tail is ranked again.
             main_reqs = {f: stat_requests(plan, lv, "main", m_lo.get((lv, f))) for f in folds}
             upper = pool_statistics(spark, scored, {f: [r for r in reqs if r not in lower_reqs]
-                                                    for f, reqs in main_reqs.items()})
+                                                    for f, reqs in main_reqs.items()}, counts)
             stats[lv] = {f: {**lower[f], **upper[f]} for f in folds}
     return stats, m_lo
 

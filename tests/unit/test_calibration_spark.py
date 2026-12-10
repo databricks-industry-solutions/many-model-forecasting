@@ -609,14 +609,31 @@ def test_spark_adaptive_cqr_ranks_each_request_once(spark, monkeypatch):
     requested = []
     real = cs.pool_statistics
 
-    def spy(spark_session, scored, requests):
+    def spy(spark_session, scored, requests, counts=None):
         requested.extend((f, r) for f, reqs in requests.items() for r in reqs)
-        return real(spark_session, scored, requests)
+        return real(spark_session, scored, requests, counts)
 
     monkeypatch.setattr(cs, "pool_statistics", spy)
     ids, y, yhat, sigma, labels, native = _data(n=12, w=4, h=3, seed=6)
     _check(spark, y, yhat, sigma, labels, native, {})
     assert requested and len(requested) == len(set(requested))
+
+
+@pytest.mark.parametrize("overrides, calls", [({}, 2), ({"method": "conformal"}, 1)])
+def test_spark_counts_the_score_groups_once_per_scored_frame(spark, monkeypatch, overrides, calls):
+    """The group sizes do not depend on the score: one count per scored frame, shared by the steps-pooled requests and
+    by both passes of the adaptive CQR split (one frame per level), and one for the conformal scores of all levels."""
+    counted = []
+    real = cs.group_counts
+
+    def spy(scored):
+        counted.append(1)
+        return real(scored)
+
+    monkeypatch.setattr(cs, "group_counts", spy)
+    _, y, yhat, sigma, labels, native = _data(n=12, w=4, h=3, seed=6)
+    _check(spark, y, yhat, sigma, labels, native, overrides)
+    assert len(counted) == calls
 
 
 def test_spark_dataframes_with_the_same_plan_are_not_separate_scoring_data(spark):
