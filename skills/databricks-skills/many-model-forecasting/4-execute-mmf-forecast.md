@@ -390,6 +390,11 @@ from the backtest errors) so that they reach the requested coverage on the backt
 window it still calibrates, but writes no out-of-sample interval metrics, which need 2 windows or more (it warns); 3
 or more also give better per-series intervals (Step 1b).
 
+If the user picks option (d) and the Step 1b `stride` is smaller than `prediction_length`, the backtest windows
+overlap. Tell them in one sentence that each held-out window then shares days with the windows it is calibrated on,
+so the out-of-sample coverage that Skill 5 reports will be optimistic, and suggest `stride = prediction_length`. Do not
+block: keep their stride if they want it.
+
 - Option (a): set `{prediction_intervals}` to `None` in every notebook.
 - Options (b)/(c): set `{prediction_intervals}` to the Python dict literal in every notebook (local, global ML, the GPU orchestrators and the serverless GPU notebooks; the Step 3e non-forecastable notebooks use the same value). If the user wants bound columns for SQL or dashboards, add `"output_format": "both"` (adds `y_lo_80`, `y_hi_80`, ...).
 - Option (d): do the same as (b)/(c), so that the models that have intervals write their bands for the calibration, and set `{calibrate_intervals}` to `True`: Step 3f generates the calibration notebook with the same levels (`{calibration_levels}`), and Step 5b creates the calibration and orchestrating jobs. For options (a)-(c), `{calibrate_intervals}` is `False`.
