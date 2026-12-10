@@ -45,6 +45,11 @@ def default_output_prefix(evaluation_output: str) -> str:
     return evaluation_output[:-len(suffix)] if evaluation_output.endswith(suffix) else evaluation_output
 
 
+def _usable_scale(s):
+    """Whether a series' scale can divide its scores: not NULL, finite and positive (never NULL itself)."""
+    return calibration_spark._finite(s) & (s > 0)
+
+
 class IntervalCalibrator:
     """
     Calibrates the prediction intervals of the latest run of each model, from the tables of run_forecast.
@@ -170,7 +175,7 @@ class IntervalCalibrator:
             train, windows, gid, date_col, target, SEASON_LENGTH[freq],
             FEATURE_PERIODS[freq], extra_cols, scale_floor=self.pi.coverage.scale_floor))
         cached = feats
-        good = col("sigma").isNotNull() & ~isnan(col("sigma")) & (col("sigma") > 0) & (col("sigma") < float("inf"))
+        good = _usable_scale(col("sigma"))
         n_bad = feats.filter(~good).count()
         if n_bad:
             median = feats.filter(good).agg(expr("percentile(sigma, 0.5)")).collect()[0][0]
@@ -251,7 +256,7 @@ class IntervalCalibrator:
                                                      FEATURE_PERIODS[freq], scale_floor=self.pi.coverage.scale_floor)
         scales = own.unionByName(computed.select(gid, col("sigma").alias(FALLBACK_SIGMA_COLUMN)))
         s = col(FALLBACK_SIGMA_COLUMN)
-        return scales.filter(s.isNotNull() & ~isnan(s) & (s > 0) & (s < float("inf")))
+        return scales.filter(_usable_scale(s))
 
     def run(self) -> Dict[str, Any]:
         """
