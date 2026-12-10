@@ -630,6 +630,63 @@ def test_fallback_corrections_by_hand(spark_session):
     assert (got[95.0]["method"], got[95.0]["score"]) == ("cqr", "signed")
 
 
+def _split_output(spark, model, level, native):
+    """The metric rows of one level's calibration block: scaled_ae, msis and, with native, native_msis."""
+    schema = calibration_spark.output_schema("uid")
+    values = {80: (2.0, 3.0), 95: (4.0, 5.0)}[int(level)]
+    rows = [("scaled_ae", 0.5), (f"msis_{level:g}", values[0])] + ([(f"native_msis_{level:g}", values[1])]
+                                                                  if native else [])
+    cal = {"kind": "calibration", "model": model, "method": "conformal", "score": "signed", "coverage_target": "series",
+           "uid": "s0", "pool_key": "__all__", "step": 1, "level": float(level), "q_lo": -1.0, "q_hi": 1.0,
+           "n_windows": 2, "shrinkage_weight": 0.5, "infinite_bound": False, "clip_lower": 0.0, "sigma": 1.0}
+    metrics = [{"kind": "metric", "model": model, "uid": "s0", "window_date": datetime(2024, 1, 1), "metric_name": m,
+                "metric_value": v} for m, v in rows]
+    return spark.createDataFrame([tuple(r.get(f.name) for f in schema.fields) for r in [cal] + metrics], schema)
+
+
+@pytest.mark.parametrize("native_levels", [(80, 95), (80,)])
+def test_a_split_model_keeps_native_wis_when_every_level_has_a_native_msis(spark_session, monkeypatch, caplog,
+                                                                         native_levels):
+    """
+    A's levels are calibrated in two blocks (80 and 95): wis is rebuilt over both levels from scaled_ae and the msis
+    rows, and native_wis from the native_msis rows when every level has one. Otherwise it is left out, logged.
+    wis = (0.5 x 0.5 + 0.1 x 2 + 0.025 x 4) / 2.5 = 0.22; native_wis = (0.25 + 0.1 x 3 + 0.025 x 5) / 2.5 = 0.27.
+    """
+    calibrator = _two_models(spark_session, monkeypatch)
+    monkeypatch.setattr(IntervalCalibrator, "level_blocks", lambda self, model, backtest: [
+        (OmegaConf.merge(self.pi, {"levels": [lv]}), backtest) for lv in (80, 95)])
+    monkeypatch.setattr(calibration_spark, "calibrate_model_spark", lambda spark, rows, features, gid, model, pi,
+                        clip_lower, materializer: (_split_output(spark, model, pi.levels[0],
+                                                                 pi.levels[0] in native_levels),
+                                               {"method": "conformal", "w": 3}))
+    with caplog.at_level("INFO"):
+        out = calibrator.run()
+    metrics = spark_session.table(out["tables"]["interval_metrics"]).filter(F.col("model") == "A").toPandas()
+    values = metrics.set_index("metric_name")["metric_value"]
+    assert values["wis"] == pytest.approx(0.22)
+    if len(native_levels) == 2:
+        assert values["native_wis"] == pytest.approx(0.27)
+    else:
+        assert "native_wis" not in values.index
+        assert "A: no native_wis, as its native bands do not cover levels [95]" in caplog.text
+
+
+def test_combined_native_wis_needs_every_level(spark_session):
+    """native_wis from native_msis rows: a series without one of the levels gets no row."""
+    pi = resolve_prediction_intervals_conf({"levels": [80, 95]})
+    cal = IntervalCalibrator(spark_session, OmegaConf.create({"group_id": "uid", "prediction_intervals": pi}),
+                             train_data=pd.DataFrame())
+    date = datetime(2024, 1, 1)
+    rows = [("a", date, "m", "scaled_ae", 0.5), ("a", date, "m", "native_msis_80", 3.0),
+            ("a", date, "m", "native_msis_95", 5.0), ("b", date, "m", "scaled_ae", 0.5),
+            ("b", date, "m", "native_msis_80", 3.0)]
+    sdf = spark_session.createDataFrame(rows, "uid string, window_date timestamp, model string, metric_name string, "
+                                              "metric_value double")
+    got = cal.combined_wis(sdf, native=True).toPandas()
+    assert list(got["uid"]) == ["a"] and list(got["metric_name"]) == ["native_wis"]
+    assert got["metric_value"].iloc[0] == pytest.approx(0.27)
+
+
 def test_combined_wis_over_several_passes_is_wis_from_metrics(spark_session):
     """wis of several calibration passes (Spark) is the numpy wis_from_metrics on the same metrics."""
     from mmf_sa.intervals.conformal import wis_from_metrics

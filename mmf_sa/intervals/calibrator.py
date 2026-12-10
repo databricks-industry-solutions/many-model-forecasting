@@ -312,16 +312,18 @@ class IntervalCalibrator:
         return [(with_levels(native, {}), backtest),
                 (with_levels(rest, {"method_by_model": {**pi.method_by_model, model: "conformal"}}), plain)]
 
-    def combined_wis(self, metrics: DataFrame) -> DataFrame:
+    def combined_wis(self, metrics: DataFrame, native: bool = False) -> DataFrame:
         """
         wis over all levels from the metric rows of several calibration passes (one row per series, window and
-        metric), with the weights of conformal.wis_weights, as conformal.wis_from_metrics.
+        metric), with the weights of conformal.wis_weights, as conformal.wis_from_metrics. native=True gives
+        native_wis, from the native_msis_<L> rows and the same scaled_ae (the point forecast's, shared by both).
+        Only the series and windows with a msis row at every level get a row.
         """
         gid = self.settings.group_id
         levels = interval_levels(self.pi)
         w_ae, w_level, d = wis_weights(levels)
         keys = [gid, "window_date", "model"]
-        msis_names = [_metric_name("msis", lv, False) for lv in levels]
+        msis_names = [_metric_name("msis", lv, native) for lv in levels]
         terms = metrics.filter(col("metric_name").isin(["scaled_ae"] + msis_names))
         weight = when(col("metric_name") == "scaled_ae", lit(w_ae))
         for lv, name in zip(levels, msis_names):
@@ -330,7 +332,7 @@ class IntervalCalibrator:
                 .agg((sum_(weight * col("metric_value")) / lit(d)).alias("metric_value"),
                      count(lit(1)).alias("_terms"))
                 .filter(col("_terms") == len(levels) + 1)
-                .select(*keys, lit("wis").alias("metric_name"), "metric_value"))
+                .select(*keys, lit(_metric_name("wis", None, native)).alias("metric_name"), "metric_value"))
 
     def calibrate_one(self, model: str, run: dict, backtest: DataFrame, features: DataFrame, clip_lower,
                       materializer) -> Dict[str, Any]:
@@ -375,7 +377,19 @@ class IntervalCalibrator:
             metrics = metrics.select(*metric_cols)
             if len(results) > 1:
                 metrics = metrics.filter(~col("metric_name").isin("wis", "native_wis"))
-                metrics = metrics.unionByName(self.combined_wis(metrics).select(*metric_cols))
+                combined = self.combined_wis(metrics).select(*metric_cols)
+                levels = interval_levels(self.pi)
+                native_msis = [_metric_name("msis", lv, True) for lv in levels]
+                present = {r[0] for r in metrics.filter(col("metric_name").isin(native_msis))
+                           .select("metric_name").distinct().collect()}
+                if len(present) == len(levels):
+                    combined = combined.unionByName(self.combined_wis(metrics, native=True).select(*metric_cols))
+                else:
+                    # The levels calibrated without a native band have no native msis: a native_wis over the others
+                    # would not compare with the calibrated wis, which covers every level.
+                    missing = [lv for lv, name in zip(levels, native_msis) if name not in present]
+                    _logger.info(f"{model}: no native_wis, as its native bands do not cover levels {missing}.")
+                metrics = metrics.unionByName(combined)
             # The three tables are written last, once all their rows are computed: a failure before then writes none
             # of them, so that a calibration_date cannot have calibration rows without scoring intervals (they are
             # separate Delta tables, written without a transaction across them). The calibration and metric rows are
