@@ -327,6 +327,14 @@ def _model_output(spark, model):
     return spark.createDataFrame([tuple(r.get(f.name) for f in schema.fields) for r in (cal, metric)], schema)
 
 
+def _with_intervals(sdf):
+    """Scoring rows with a quantile map at 80 and 95% (the default levels), unless they have one."""
+    if "y_quantiles" in sdf.columns:
+        return sdf
+    full = F.create_map(*[x for k in ("0.025", "0.1", "0.9", "0.975") for x in (F.lit(k), F.array(F.lit(1.0)))])
+    return sdf.withColumn("y_quantiles", full)
+
+
 def _two_models(spark_session, monkeypatch, scoring=None, windows=None):
     """
     A calibrator of two models A and B whose calibration is stubbed (calibrate_model_spark returns one calibration row
@@ -350,7 +358,8 @@ def _two_models(spark_session, monkeypatch, scoring=None, windows=None):
         def scoring(self, model):
             return self.spark.createDataFrame([("s0", model)], "uid string, model string")
     monkeypatch.setattr(IntervalCalibrator, "scoring_intervals",
-                        lambda self, model, run, cal, features, materializer: (scoring(self, model), None))
+                        lambda self, model, run, cal, features, materializer: (_with_intervals(scoring(self, model)),
+                                                                               None))
     conf = OmegaConf.create({
         "evaluation_output": "unused", "scoring_output": "unused", "train_data": None, "output_prefix": prefix,
         "group_id": "uid", "date_col": "ds", "target": "y", "freq": "D", "models": None, "run_ids": None,
@@ -409,6 +418,45 @@ def test_a_model_whose_scoring_fails_writes_none_of_its_tables(spark_session, mo
     assert "scoring_output is unreadable" in out["models"]["A"]["error"]
     assert "error" not in out["models"]["B"] and out["models"]["B"]["scoring_rows"] == 1
     assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
+
+
+def _intervals(spark, model, maps):
+    """Scoring rows of a model, one per quantile map."""
+    return spark.createDataFrame([(f"s{i}", model, m) for i, m in enumerate(maps)],
+                                 "uid string, model string, y_quantiles map<string,array<double>>")
+
+
+def test_a_model_whose_intervals_are_all_null_is_an_error(spark_session, monkeypatch, caplog):
+    """
+    Every scoring row of A got NULL intervals (as a CQR model scored without native quantiles): A is an error in the
+    summary and none of its rows are written; B is written in full.
+    """
+    def scoring(self, model):
+        return _intervals(self.spark, model, [None, None] if model == "A" else [
+            {"0.025": [1.0], "0.1": [1.0], "0.9": [2.0], "0.975": [3.0]}])
+
+    with caplog.at_level("ERROR"):
+        out = _two_models(spark_session, monkeypatch, scoring).run()
+    a = out["models"]["A"]
+    assert "every one of its 2 scoring rows got NULL intervals" in a["error"] and a["null_interval_rows"] == 2
+    assert "error" not in out["models"]["B"] and out["models"]["B"]["null_interval_rows"] == 0
+    assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
+
+
+def test_null_intervals_of_some_rows_are_counted_and_logged(spark_session, monkeypatch, caplog):
+    """One row NULL at every level and one at 95% only (a model whose native range is 10-90%): counted, logged, and
+    the model is written."""
+    full = {"0.025": [1.0], "0.1": [1.0], "0.9": [2.0], "0.975": [3.0]}
+
+    def scoring(self, model):
+        return _intervals(self.spark, model, [full, None, {"0.1": [1.0], "0.9": [2.0]}] if model == "A" else [full])
+
+    with caplog.at_level("WARNING"):
+        out = _two_models(spark_session, monkeypatch, scoring).run()
+    a = out["models"]["A"]
+    assert "error" not in a and a["null_interval_rows"] == 1 and a["scoring_rows"] == 3
+    assert "A: 1 of 3 scoring rows got NULL intervals at every level, and 1 at some levels only" in caplog.text
+    assert _rows_by_model(spark_session, out)["scoring"] == ["A", "B"]
 
 
 def test_a_model_without_forecasts_in_scoring_output_is_an_error(spark_session, monkeypatch, caplog):

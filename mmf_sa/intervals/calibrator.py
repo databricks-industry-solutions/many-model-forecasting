@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from omegaconf import DictConfig, OmegaConf
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import (
-    abs as abs_, array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
+    abs as abs_, array_contains, array_sort, avg, coalesce, col, collect_list, count, create_map, explode, expr, first, isnan, lit, map_keys, max,
     min, round as round_, row_number, struct, sum as sum_, to_timestamp, when,
 )
 from pyspark.sql.types import ArrayType, DoubleType, MapType, StringType, StructField, StructType, TimestampType
@@ -396,6 +396,20 @@ class IntervalCalibrator:
                            "none of its rows are written")
                 _logger.error(f"{model}: {message}.")
                 return {**summary, "error": message, "scoring_rows": 0}
+            n_null, n_partial = self.null_interval_rows(scoring)
+            summary["null_interval_rows"] = n_null
+            if n_null == n_scoring:
+                # Calibration rows without a single usable interval would look like a success (the leave-one-window-
+                # out coverage is computed on the backtest): the model is an error, and none of its tables are written.
+                message = (f"every one of its {n_scoring} scoring rows got NULL intervals, e.g. a CQR model whose "
+                           "scoring_output has no native quantiles (scored with prediction_intervals off); none of its "
+                           "rows are written")
+                _logger.error(f"{model}: {message}.")
+                return {**summary, "error": message, "scoring_rows": n_scoring}
+            if n_null or n_partial:
+                _logger.warning(f"{model}: {n_null} of {n_scoring} scoring rows got NULL intervals at every level, and "
+                                f"{n_partial} at some levels only (a missing or non-finite native band, or a missing "
+                                "or non-finite forecast).")
             summary["coverage"] = {}
             for r in (metrics.filter(col("metric_name").rlike("^(native_)?coverage_"))
                       .groupBy("metric_name").agg(avg("metric_value").alias("v"))
@@ -413,6 +427,30 @@ class IntervalCalibrator:
                 materializer.uncache(result)
             materializer.uncache(backtest)
         return summary
+
+    def null_interval_rows(self, scoring: DataFrame) -> Tuple[int, int]:
+        """
+        The scoring rows (scoring_intervals) whose interval columns are NULL at every level, and those NULL at some
+        levels only, counted in one aggregate of the cached rows. A level is NULL when its quantile pair is missing
+        from the quantile map (quantile_map) or its bound columns are NULL (lo_hi).
+        """
+        levels = interval_levels(self.pi)
+        target, output_format = self.settings.target, self.pi.output_format
+        missing = []
+        for lv in levels:
+            if output_format in ("lo_hi", "both"):
+                missing.append(col(interval_column(target, "lo", lv)).isNull())
+            else:
+                keys = [quantile_key(q) for q in level_quantiles(lv)]
+                qmap = col(quantiles_column(target))
+                missing.append(qmap.isNull() | ~(array_contains(map_keys(qmap), keys[0])
+                                                 & array_contains(map_keys(qmap), keys[1])))
+        every, some = missing[0], missing[0]
+        for m in missing[1:]:
+            every, some = every & m, some | m
+        r = scoring.agg(sum_(when(every, 1).otherwise(0)).alias("every"),
+                        sum_(when(some & ~every, 1).otherwise(0)).alias("some")).collect()[0]
+        return int(r["every"] or 0), int(r["some"] or 0)
 
     def append(self, sdf: DataFrame, table: str) -> None:
         """
@@ -620,8 +658,10 @@ def calibrate_intervals(
             coverage (target, shrinkage_kappa, pool_horizon, min_scores_per_group, group_col), score, clip_lower.
             See calibration_config and mmf_sa/README.md.
     Returns: Dict with the output table names ("tables") and a summary per model ("models"). A model whose
-        calibration failed, or whose run has no forecasts in scoring_output (its scoring failed), has an "error" in
-        its summary, and none of its rows are written.
+        calibration failed, whose run has no forecasts in scoring_output (its scoring failed), or whose forecasts all
+        got NULL intervals (e.g. a CQR model scored without native quantiles) has an "error" in its summary, and none
+        of its rows are written. The summary counts the scoring rows with NULL intervals at every level
+        ("null_interval_rows"); rows NULL at some levels are logged.
     Writes, appending, with run_id, run_date (of the forecast run) and calibration_date:
         <output_prefix>_evaluation_output_calibration: the corrections per model, series, step and level;
         <output_prefix>_evaluation_output_interval_metrics: leave-one-window-out coverage, miss rates, MSIS, width,
