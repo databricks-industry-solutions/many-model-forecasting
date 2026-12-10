@@ -31,7 +31,7 @@ from mmf_sa.intervals.calibration_scoring import (
 from mmf_sa.intervals.config import interval_levels, level_quantiles
 from mmf_sa.intervals.conformal import wis_weights
 from mmf_sa.intervals.scoring import interval_column, interval_columns, quantiles_column
-from mmf_sa.intervals.features import FEATURE_PERIODS, SEASON_LENGTH, group_columns
+from mmf_sa.intervals.features import FEATURE_PERIODS, SEASON_LENGTH, group_columns, uses_abc_xyz
 from mmf_sa.intervals.quantiles import quantile_key
 
 _logger = logging.getLogger(__name__)
@@ -136,7 +136,8 @@ class IntervalCalibrator:
     def calibration_features(self, first_window: DataFrame, materializer) -> Tuple[DataFrame, float]:
         """
         Per-series features (sigma, classes, user group columns) as a Spark DataFrame, and the minimum of
-        the training target.
+        the training target. The ABC and XYZ classes are computed only when group_col uses them (NULL otherwise);
+        the Syntetos-Boylan class always.
         Parameters:
             first_window (DataFrame): Series id (string) and first backtest window start date per series.
             materializer (calibration_spark.Materializer): Caches the features (returned cached).
@@ -170,7 +171,7 @@ class IntervalCalibrator:
                             "they use the median scale of the other series.")
             feats = feats.withColumn("sigma", when(good, col("sigma")).otherwise(lit(1.0 if median is None
                                                                                        else float(median))))
-        classified = materializer.cache(calibration_spark.classify(feats, gid))
+        classified = materializer.cache(calibration_spark.classify(feats, gid, abc_xyz=uses_abc_xyz(self.pi)))
         classified.count()
         materializer.uncache(cached)
         return classified, 0.0 if min_target is None else float(min_target)

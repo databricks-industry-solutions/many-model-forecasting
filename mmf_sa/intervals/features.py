@@ -29,3 +29,15 @@ def group_columns(pi_conf) -> list:
         return []
     cols = [group_col] if isinstance(group_col, str) else list(group_col)
     return [c for c in cols if c not in COMPUTED_GROUP_COLS]
+
+
+def uses_abc_xyz(pi_conf) -> bool:
+    """
+    Whether coverage.group_col pools by the ABC or XYZ classes ("auto" is ABC x XYZ). They rank every series by volume
+    and by CV, so they are computed only then; the Syntetos-Boylan class needs no ranking and is always computed.
+    """
+    group_col = pi_conf["coverage"]["group_col"]
+    if group_col is None:
+        return False
+    cols = ["abc_xyz"] if group_col == "auto" else ([group_col] if isinstance(group_col, str) else list(group_col))
+    return any(c in ("abc_xyz", "abc_class", "xyz_class") for c in cols)

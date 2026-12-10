@@ -431,7 +431,9 @@ print(json.dumps(calibration, indent=1))
 
 # COMMAND ----------
 
-classes = (spark.table(f"{PREFIX}_default_evaluation_output_calibration")
+# The abc_xyz run pools by the ABC x XYZ classes, so its rows carry them (the other runs leave them NULL). Its sigma
+# is the default run's: the two differ only in their pools.
+classes = (spark.table(f"{PREFIX}_abc_xyz_evaluation_output_calibration")
            .select("unique_id", "sigma", F.concat("abc_class", "xyz_class").alias("abc_xyz"), "sb_class")
            .distinct().toPandas().drop_duplicates("unique_id").set_index("unique_id"))
 classes["sigma_decile"] = (pd.qcut(classes["sigma"].rank(method="first"), 10, labels=False) + 1).astype(str)

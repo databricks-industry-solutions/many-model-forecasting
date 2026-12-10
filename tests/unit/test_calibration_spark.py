@@ -456,13 +456,27 @@ def test_spark_merged_pools_by_hand(spark):
     assert pools.loc["A", "pool_lowo"] == "A" and pools.loc["B", "pool_lowo"] == OTHER_GROUP
 
 
-def test_spark_pool_statistics_match_a_sort_and_rank(spark):
+def _no_exact_ranking(monkeypatch):
+    """Every group bracketed (EXACT_GROUP_MAX 0), and a failure if any of them falls back to row_number."""
+    monkeypatch.setattr(cs, "EXACT_GROUP_MAX", 0)
+
+    def exact(*args):
+        raise AssertionError("a bracket missed its rank")
+
+    monkeypatch.setattr(cs, "_exact_statistics", exact)
+
+
+@pytest.mark.parametrize("bracketed", [False, True])
+def test_spark_pool_statistics_match_a_sort_and_rank(spark, monkeypatch, bracketed):
     """
     spark.pool_statistics, the exact order statistics of every fold, pool and step, against numpy_pool_statistics (a
     sort and a conformal rank on small arrays): rounded scores (ties), two pools, steps pooled or not, both tails, at
-    ranks that are finite and beyond the scores (infinite).
+    ranks that are finite and beyond the scores (infinite). Ranked with row_number, or bracketed by percentile_approx
+    first, as groups larger than EXACT_GROUP_MAX are.
     """
     from .calibration_reference import numpy_pool_statistics
+    if bracketed:
+        _no_exact_ranking(monkeypatch)
     rng = np.random.default_rng(11)
     n, w, h = 13, 4, 3
     e = np.round(rng.normal(0, 1, (n, w, h)), 1)
@@ -478,6 +492,67 @@ def test_spark_pool_statistics_match_a_sort_and_rank(spark):
         expected = numpy_pool_statistics({"e": e[:, idx]}, pools, requests)
         assert got[fold] == expected, fold
     assert any(inf for value, inf in got[w].values()) and not all(inf for value, inf in got[w].values())
+
+
+def test_spark_bracketed_statistics_are_exact_on_many_tied_scores(spark, monkeypatch):
+    """
+    40,000 to 60,000 scores per fold, 60% of them 0 and the rest rounded to 0.01 (as on intermittent series), with
+    percentile_approx at accuracy 1,000 (a rank error of up to 60, brackets of about 180 ranks): every bracket holds its
+    rank, and the statistics equal a sort and a rank, both tails, steps pooled or not, at levels from 0.001 to 0.999.
+    """
+    from .calibration_reference import numpy_pool_statistics
+    _no_exact_ranking(monkeypatch)
+    monkeypatch.setattr(cs, "APPROX_ACCURACY", 1000)
+    monkeypatch.setattr(cs, "BRACKET", 3.0 / 1000)
+    rng = np.random.default_rng(12)
+    n, w, h = 4_000, 3, 5
+    e = np.where(rng.random((n, w, h)) < 0.6, 0.0, np.round(rng.standard_t(3, (n, w, h)), 2))
+    pools = np.full(n, "__all__", dtype=object)
+    requests = [("e", 0.05, False, False), ("e", 0.95, True, False), ("e", 0.5, True, True),
+                ("e", 0.001, False, True), ("e", 0.999, True, True)]
+    cols = {"fold": [], "step": [], "e": []}
+    for f in range(w + 1):
+        idx = np.arange(w) if f == w else np.delete(np.arange(w), f)
+        sub = e[:, idx]
+        cols["fold"].append(np.full(sub.size, f))
+        cols["step"].append(np.tile(np.arange(1, h + 1), sub.size // h))
+        cols["e"].append(sub.ravel())
+    pdf = pd.DataFrame({k: np.concatenate(v) for k, v in cols.items()}).assign(pool="__all__")
+    scored = spark.createDataFrame(pdf[["fold", "pool", "step", "e"]], "fold int, pool string, step int, e double")
+    got = cs.pool_statistics(spark, scored, {f: requests for f in range(w + 1)})
+    for f in range(w + 1):
+        idx = np.arange(w) if f == w else np.delete(np.arange(w), f)
+        assert got[f] == numpy_pool_statistics({"e": e[:, idx]}, pools, requests), f
+
+
+def test_spark_a_missed_bracket_is_ranked_exactly(spark, monkeypatch, caplog):
+    """A rank outside its bracket (here every bracket is [min, min]) falls back to row_number, with a warning."""
+    from .calibration_reference import numpy_pool_statistics
+    monkeypatch.setattr(cs, "EXACT_GROUP_MAX", 0)
+    monkeypatch.setattr(cs, "_bracket_levels", lambda k, n: (0.0, 0.0))
+    rng = np.random.default_rng(13)
+    e = rng.normal(0, 1, (40, 2, 3))
+    requests = [("e", 0.9, True, False), ("e", 0.1, False, True)]
+    rows = [{"fold": 2, "pool": "__all__", "step": k + 1, "e": float(e[i, j, k])}
+            for i in range(40) for j in range(2) for k in range(3)]
+    scored = spark.createDataFrame(pd.DataFrame(rows), "fold int, pool string, step int, e double")
+    with caplog.at_level("WARNING"):
+        got = cs.pool_statistics(spark, scored, {2: requests})
+    assert got[2] == numpy_pool_statistics({"e": e}, np.full(40, "__all__", dtype=object), requests)
+    assert "fell outside their percentile_approx bracket" in caplog.text
+
+
+@pytest.mark.parametrize("overrides", [{}, {"method": "conformal"}, FORMER,
+                                       {"method": "conformal", "coverage": {"target": "series_scale"}}])
+def test_spark_bracketed_statistics_give_the_same_calibration(spark, monkeypatch, overrides):
+    """A whole calibration with every pool group bracketed (as large pools are) equals the one ranked with
+    row_number."""
+    _, y, yhat, sigma, labels, native = _data(seed=14)
+    pi = _pi(**overrides)
+    exact, _ = spark_fit(spark, y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0)
+    _no_exact_ranking(monkeypatch)
+    bracketed, _ = spark_fit(spark, y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0)
+    _same(exact, bracketed)
 
 
 def test_spark_classes_by_hand(spark):
@@ -498,6 +573,15 @@ def test_spark_classes_by_hand(spark):
     assert list(got["abc_class"]) == ["A", "A", "B", "B", "C"]
     assert list(got["xyz_class"]) == ["Z", "X", "Y", "Z", "X"]
     assert list(got["abc_xyz"]) == ["AZ", "AX", "BY", "BZ", "CX"]
+
+
+def test_spark_classes_without_ranking(spark):
+    """abc_xyz=False: the Syntetos-Boylan class only, ABC and XYZ NULL."""
+    feats = pd.DataFrame({"uid": ["a", "b"], "sigma": 1.0, "volume": [5.0, 1.0], "cv": [0.1, 0.2], "adi": [1.0, 2.0],
+                          "cv2": [0.1, 0.6]})
+    got = cs.classify(spark.createDataFrame(feats), "uid", abc_xyz=False).toPandas().set_index("uid").loc[["a", "b"]]
+    assert list(got["sb_class"]) == ["smooth", "lumpy"]
+    assert got[["abc_class", "xyz_class", "abc_xyz"]].isna().all().all()
 
 
 def test_spark_classes_of_two_series_without_volume(spark):

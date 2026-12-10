@@ -209,6 +209,19 @@ def test_series_without_a_positive_scale_use_the_median_scale(spark, caplog):
     assert "1 series have no positive seasonal-naive scale" in caplog.text
 
 
+@pytest.mark.parametrize("group_col, ranked", [(None, False), ("auto", True), ("sb_class", False),
+                                               (["store", "xyz_class"], True)])
+def test_abc_and_xyz_classes_only_when_a_pool_uses_them(spark, group_col, ranked):
+    """ABC and XYZ rank every series in one task: without a pool that uses them they are NULL. The Syntetos-Boylan
+    class is always computed."""
+    train = _train(n_series=4).assign(store="st")
+    cal = _features_calibrator(spark, train, group_col=group_col)
+    feats = cal.calibration_features(_first_windows(spark, ["s0", "s1", "s2", "s3"]), cal.materializer())[0].toPandas()
+    assert feats["sb_class"].notna().all()
+    for c in ("abc_class", "xyz_class", "abc_xyz"):
+        assert feats[c].notna().all() if ranked else feats[c].isna().all(), c
+
+
 def test_a_scale_of_one_when_no_series_has_a_positive_scale(spark):
     train = _train(n_series=2).assign(y=0.0)
     np.testing.assert_array_equal(_sigma(spark, train, ["s0", "s1"]).to_numpy(), [1.0, 1.0])

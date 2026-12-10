@@ -571,10 +571,29 @@ logs a warning when the training target has negative values (like a price) or li
 #### Scaling
 
 Nothing that grows with the number of series is collected to the driver. The pooled conformal quantiles are exact
-order statistics computed with `row_number()` over (fold, pool, step), and the leave-one-window-out folds are computed
-in one pass; the driver only receives pool statistics (pools x steps), the adaptive CQR miss rates and the per-level
-fallback corrections. On serverless, where DataFrames cannot be cached, intermediate results are written to temporary
-tables `<prefix>_pi_tmp_*`, dropped at the end. 1M series x 2 models took 7.8 minutes on 4 x i3.2xlarge
+order statistics of each (fold, pool, step) group of scores:
+
+- A group of up to 1M scores is ranked with `row_number()`, in one task.
+- A larger group, such as the single default pool of many series, is never sorted in one task. `percentile_approx`
+  (accuracy 100,000) brackets each conformal rank within 0.003% of the group's scores on each side. One grouped
+  aggregate then counts the scores below the bracket and collects the few inside it, about 0.006% of the group
+  whatever the ties, and the driver picks the exact order statistic among them. Both steps are distributed
+  aggregates. A rank outside its bracket, beyond `percentile_approx`'s error bound, is ranked with `row_number()`
+  instead, with a warning.
+
+The driver only receives these statistics (pools x steps), the adaptive CQR miss rates and the per-level fallback
+corrections.
+
+**Costs.**
+- **The folds.** The leave-one-window-out folds copy each backtest row once per fold, for every window but its own:
+  with N series, W windows and H steps, the pool statistics read about N x W^2 x H rows (W x H rows per series and
+  W + 1 folds, less the held-out window). That is about 630M rows at 10M series with W = 3 and H = 7.
+- **The ABC and XYZ classes.** They rank every series by volume and by CV in one task, so they are computed only when
+  `group_col` is "auto" or names one of them, and are NULL in `calibration_output` otherwise. The Syntetos-Boylan
+  class needs no ranking and is always computed.
+
+On serverless, where DataFrames cannot be cached, intermediate results are written to temporary tables
+`<prefix>_pi_tmp_*`, dropped at the end. 1M series x 2 models took 7.8 minutes on 4 x i3.2xlarge
 (`tests/validation/pi_scale_calibration.py`).
 
 ## Hierarchical Reconciliation

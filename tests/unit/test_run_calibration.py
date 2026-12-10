@@ -17,7 +17,7 @@ from mmf_sa.intervals.conformal import (
     finalize_bounds, fit_plan, interval_metrics, residual_bounds, tail_quantiles, windows_for_finite_bounds,
     wis_from_metrics,
 )
-from mmf_sa.intervals.features import group_columns
+from mmf_sa.intervals.features import group_columns, uses_abc_xyz
 from mmf_sa.exceptions import ConfigurationError
 
 from .calibration_reference import spark_fit
@@ -281,6 +281,12 @@ def test_pooling_names_map_to_the_internal_settings(overrides, cqr_pool, group_c
     pi = OmegaConf.to_container(resolve_prediction_intervals_conf(overrides))
     assert (pi["cqr_pool"], pi["coverage"]["group_col"]) == (cqr_pool, group_col)
     assert "pool" not in pi and "group_col" not in pi
+
+
+@pytest.mark.parametrize("group_col, uses", [(None, False), ("auto", True), ("sb_class", False), ("abc_class", True),
+                                             (["store", "xyz_class"], True), (["store", "sb_class"], False)])
+def test_uses_abc_xyz(group_col, uses):
+    assert uses_abc_xyz(_pi(coverage={"group_col": group_col})) is uses
 
 
 def test_group_columns():

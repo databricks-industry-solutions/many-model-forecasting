@@ -5,13 +5,15 @@ is collected to the driver: only window/horizon counts, group-label counts, pool
 requests), the adaptive-split miss rates, and scalars.
 
 - Backtest rows are aligned and exploded to one row per series, window and step (long_backtest).
-- Pool quantiles are exact order statistics: row_number() over (fold, pool, step) ordered by score,
-  joined to the conformal ranks of each pool (pool_statistics). Tests check them against a sort and a rank in numpy
-  (numpy_pool_statistics in tests/unit/calibration_reference.py).
+- Pool quantiles are exact order statistics at the conformal ranks of each (fold, pool, step) group
+  (pool_statistics): row_number() for groups of up to EXACT_GROUP_MAX scores, and for larger ones percentile_approx
+  brackets refined by one grouped aggregate, so that no task sorts a whole pool. Tests check them against a sort and
+  a rank in numpy (numpy_pool_statistics in tests/unit/calibration_reference.py).
 - The per-series combination, the corrections and the leave-one-window-out metrics run per series in
   applyInPandas, with intervals.conformal.fit_from_statistics.
 """
 import logging
+import math
 import uuid
 from contextlib import contextmanager
 from typing import Tuple
@@ -248,15 +250,21 @@ def series_features(train: DataFrame, first_window: DataFrame, series_col: str, 
     return out
 
 
-def classify(features: DataFrame, series_col: str) -> DataFrame:
+def classify(features: DataFrame, series_col: str, abc_xyz: bool = True) -> DataFrame:
     """
     Syntetos-Boylan classes (ADI and CV2 against SB_ADI and SB_CV2), ABC (cumulative shares of volume, largest first,
     up to ABC_SHARES), XYZ (terciles of the rank by CV, X the least volatile; X for fewer than 3 series) and ABC x
     XYZ. Ties are broken by series id.
+    abc_xyz (bool): False leaves abc_class, xyz_class and abc_xyz NULL. They rank every series by volume and by CV
+        in a window without partition, that is in one task (features.uses_abc_xyz tells when a pool needs them).
     """
     sb = (F.when((F.col("adi") < SB_ADI) & (F.col("cv2") < SB_CV2), "smooth")
           .when(F.col("adi") < SB_ADI, "erratic")
           .when(F.col("cv2") < SB_CV2, "intermittent").otherwise("lumpy"))
+    if not abc_xyz:
+        null = F.lit(None).cast(StringType())
+        return (features.withColumn("sb_class", sb).withColumn("abc_class", null).withColumn("xyz_class", null)
+                .withColumn("abc_xyz", null))
     everyone = Window.partitionBy()
     by_volume = Window.orderBy(F.col("volume").desc(), F.col(series_col).asc()).rowsBetween(
         Window.unboundedPreceding, Window.currentRow)
@@ -375,9 +383,107 @@ def series_scale_scores(folded_rows: DataFrame, series_col: str, plan: dict, e) 
     return scored, means
 
 
+# Groups of scores (fold, pool[, step]) larger than this are not sorted in one task: their order statistics are
+# bracketed first by percentile_approx, a distributed aggregate (_bracketed_statistics). Both ways are exact.
+EXACT_GROUP_MAX = 1_000_000
+# percentile_approx's accuracy: the rank of each bracket bound is within n / APPROX_ACCURACY of the one asked for.
+APPROX_ACCURACY = 100_000
+# Half-width of a bracket, as a share of the group's scores: three times the rank error of percentile_approx.
+BRACKET = 3.0 / APPROX_ACCURACY
+
+
+def _exact_statistics(spark: SparkSession, scored: DataFrame, keys: list, targets: list) -> list:
+    """
+    The order statistics of targets (dicts of keys, _rn the 1-based rank, _req, _inf), by row_number over each group
+    of keys ordered by score (_s). Only the groups of targets are ranked. Returns the target dicts with their _s.
+    """
+    schema = StructType(
+        [StructField("fold", IntegerType()), StructField("pool", StringType())]
+        + ([] if "step" not in keys else [StructField("step", IntegerType())])
+        + [StructField("_rn", IntegerType()), StructField("_req", StringType()), StructField("_inf", BooleanType())])
+    pdf = pd.DataFrame(targets)[[f.name for f in schema.fields]]
+    pdf = pdf.astype({c: "int32" for c in ("fold", "step", "_rn") if c in pdf.columns})
+    target_df = spark.createDataFrame(pdf, schema)
+    rows = scored.join(F.broadcast(target_df.select(*keys).distinct()), on=keys, how="left_semi")
+    ranked = rows.withColumn("_rn", F.row_number().over(Window.partitionBy(*keys).orderBy("_s")))
+    return ranked.join(F.broadcast(target_df), on=keys + ["_rn"], how="inner").toPandas().to_dict("records")
+
+
+def _bracket_levels(k: int, n: int):
+    """The percentile_approx levels that bracket rank k of n scores, on a grid of 1 / APPROX_ACCURACY (few distinct
+    levels across groups and folds)."""
+    lo = math.floor((k / n - BRACKET) * APPROX_ACCURACY) / APPROX_ACCURACY
+    hi = math.ceil((k / n + BRACKET) * APPROX_ACCURACY) / APPROX_ACCURACY
+    return round(min(max(lo, 0.0), 1.0), 9), round(min(max(hi, 0.0), 1.0), 9)
+
+
+def _bracketed_statistics(spark: SparkSession, scored: DataFrame, keys: list, targets: list) -> Tuple[list, list]:
+    """
+    Exact order statistics of large groups in two distributed aggregates, without sorting a group in one task:
+    1. percentile_approx gives bounds a <= b around each target rank k (BRACKET on each side);
+    2. one grouped aggregate counts the scores below and at a and b, and collects the scores strictly between them,
+       of which there are about 2 x BRACKET x n whatever the ties (their ranks lie between those of a and b).
+    The k-th score is then a, the (k - #(s <= a))-th of the scores between, or b. A target whose rank falls outside
+    its bracket (beyond percentile_approx's error bound) is returned in the second list, for _exact_statistics.
+    Returns: (the target dicts with their _s, the targets left out).
+    """
+    by_group = {}
+    for t in targets:
+        by_group.setdefault(tuple(t[c] for c in keys), []).append(t)
+    levels = sorted({lv for t in targets for lv in _bracket_levels(t["_rn"], t["_n"])})
+    group_keys = spark.createDataFrame(pd.DataFrame([dict(zip(keys, g)) for g in by_group]).astype(
+        {c: "int32" for c in ("fold", "step") if c in keys}))
+    rows = scored.join(F.broadcast(group_keys), on=keys, how="left_semi")
+    approx = (rows.groupBy(*keys).agg(F.percentile_approx("_s", levels, APPROX_ACCURACY).alias("_q"))
+              .toPandas().to_dict("records"))
+    index = {lv: i for i, lv in enumerate(levels)}
+    width = max(len(ts) for ts in by_group.values())
+    bounds = {}
+    for rec in approx:
+        group = tuple(rec[c] for c in keys)
+        q = [float(v) for v in rec["_q"]]
+        pairs = [(q[index[lo]], q[index[hi]]) for lo, hi in (_bracket_levels(t["_rn"], t["_n"])
+                                                             for t in by_group[group])]
+        pairs += [(None, None)] * (width - len(pairs))
+        bounds[group] = {**dict(zip(keys, group)), "_a": [a for a, _ in pairs], "_b": [b for _, b in pairs]}
+    bounds_df = spark.createDataFrame(
+        pd.DataFrame(list(bounds.values())).astype({c: "int32" for c in ("fold", "step") if c in keys}),
+        StructType([StructField(c, IntegerType() if c != "pool" else StringType()) for c in keys]
+                   + [StructField("_a", ArrayType(DoubleType())), StructField("_b", ArrayType(DoubleType()))]))
+    s = F.col("_s")
+    aggs = []
+    for i in range(width):
+        a, b = F.element_at("_a", i + 1), F.element_at("_b", i + 1)
+        aggs += [F.sum(F.when(s < a, 1).otherwise(0)).alias(f"_lt_a{i}"),
+                 F.sum(F.when(s <= a, 1).otherwise(0)).alias(f"_le_a{i}"),
+                 F.sum(F.when(s < b, 1).otherwise(0)).alias(f"_lt_b{i}"),
+                 F.sum(F.when(s <= b, 1).otherwise(0)).alias(f"_le_b{i}"),
+                 F.collect_list(F.when((s > a) & (s < b), s)).alias(f"_in{i}")]
+    counted = rows.join(F.broadcast(bounds_df), on=keys, how="inner").groupBy(*keys).agg(*aggs)
+    found, missed = [], []
+    for rec in counted.toPandas().to_dict("records"):
+        group = tuple(rec[c] for c in keys)
+        for i, t in enumerate(by_group[group]):
+            k, a, b = t["_rn"], bounds[group]["_a"][i], bounds[group]["_b"][i]
+            lt_a, le_a, lt_b, le_b = (int(rec[f"_{n}{i}"]) for n in ("lt_a", "le_a", "lt_b", "le_b"))
+            if lt_a < k <= le_a:
+                value = a
+            elif le_a < k <= lt_b:
+                value = sorted(float(v) for v in rec[f"_in{i}"])[k - le_a - 1]
+            elif lt_b < k <= le_b:
+                value = b
+            else:
+                missed.append(t)
+                continue
+            found.append({**t, "_s": value})
+    return found, missed
+
+
 def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict) -> dict:
     """
-    Exact pool order statistics of every fold: row_number over (fold, pool, step) at the conformal ranks.
+    Exact pool order statistics of every fold, at the conformal ranks of each (fold, pool, step) group of scores.
+    Groups of up to EXACT_GROUP_MAX scores are ranked with row_number; larger ones (one pool of many series) are
+    bracketed first by percentile_approx (_bracketed_statistics), so that no task sorts a whole group.
     Parameters:
         scored (DataFrame): Folded rows with fold, pool, step and the score columns.
         requests (dict): fold -> list of (score, q, upper, steps_pooled) requests.
@@ -394,21 +500,25 @@ def pool_statistics(spark: SparkSession, scored: DataFrame, requests: dict) -> d
             for req in requests.get(int(rec["fold"]), []):
                 if (req[0], req[3]) != (score, pooled):
                     continue
-                k, inf = conformal_rank(int(rec["_count"]), req[1], upper=req[2])
-                targets.append({**{c: rec[c] for c in keys}, "_rn": k, "_req": repr(req), "_inf": inf})
+                n = int(rec["_count"])
+                k, inf = conformal_rank(n, req[1], upper=req[2])
+                targets.append({**{c: rec[c] for c in keys}, "_rn": k, "_req": repr(req), "_inf": inf, "_n": n})
         if not targets:
             continue
-        target_schema = StructType(
-            [StructField("fold", IntegerType()), StructField("pool", StringType())]
-            + ([] if pooled else [StructField("step", IntegerType())])
-            + [StructField("_rn", IntegerType()), StructField("_req", StringType()), StructField("_inf", BooleanType())])
-        target_pdf = pd.DataFrame(targets)[[f.name for f in target_schema.fields]]
-        target_pdf = target_pdf.astype({c: "int32" for c in ("fold", "step", "_rn") if c in target_pdf.columns})
-        target_df = spark.createDataFrame(target_pdf, target_schema)
-        ranked = scored.select(*keys, F.col(score).alias("_s")).withColumn(
-            "_rn", F.row_number().over(Window.partitionBy(*keys).orderBy("_s")))
-        values = ranked.join(F.broadcast(target_df), on=keys + ["_rn"], how="inner").toPandas()
-        for rec in values.to_dict("records"):
+        rows = scored.select(*keys, F.col(score).alias("_s"))
+        small = [t for t in targets if t["_n"] <= EXACT_GROUP_MAX]
+        large = [t for t in targets if t["_n"] > EXACT_GROUP_MAX]
+        values = []
+        if large:
+            found, missed = _bracketed_statistics(spark, rows, keys, large)
+            if missed:
+                _logger.warning(f"{len(missed)} pool statistics fell outside their percentile_approx bracket; they "
+                                "are ranked exactly in one task per group.")
+            values += found
+            small += missed
+        if small:
+            values += _exact_statistics(spark, rows, keys, small)
+        for rec in values:
             step = 0 if pooled else int(rec["step"])
             out[int(rec["fold"])][(rec["pool"], step, by_id[rec["_req"]])] = (float(rec["_s"]), bool(rec["_inf"]))
     return out
