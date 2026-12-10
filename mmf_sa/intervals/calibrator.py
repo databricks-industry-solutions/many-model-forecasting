@@ -386,6 +386,15 @@ class IntervalCalibrator:
             scoring = materializer.cache(scoring)
             staged.append(scoring)
             n_scoring = scoring.count()
+            if not n_scoring:
+                # Its backtest ran but its scoring did not (or failed): calibration rows without scoring intervals
+                # would look like a success, so the model is an error and none of its tables are written.
+                use_case = self.settings.get("use_case")
+                message = (f"no forecasts of run {run['run_id']} in {self.settings.scoring_output}"
+                           f"{f' for use_case {use_case!r}' if use_case else ''}: its scoring failed or did not run; "
+                           "none of its rows are written")
+                _logger.error(f"{model}: {message}.")
+                return {**summary, "error": message, "scoring_rows": 0}
             summary["coverage"] = {}
             for r in (metrics.filter(col("metric_name").rlike("^(native_)?coverage_"))
                       .groupBy("metric_name").agg(avg("metric_value").alias("v"))
@@ -609,7 +618,9 @@ def calibrate_intervals(
             Advanced: cqr_score, cqr_tail_split, cqr_pool ("series" shrinks the CQR corrections toward the pool),
             coverage (target, shrinkage_kappa, pool_horizon, min_scores_per_group, group_col), score, clip_lower.
             See calibration_config and mmf_sa/README.md.
-    Returns: Dict with the output table names ("tables") and a summary per model ("models").
+    Returns: Dict with the output table names ("tables") and a summary per model ("models"). A model whose
+        calibration failed, or whose run has no forecasts in scoring_output (its scoring failed), has an "error" in
+        its summary, and none of its rows are written.
     Writes, appending, with run_id, run_date (of the forecast run) and calibration_date:
         <output_prefix>_evaluation_output_calibration: the corrections per model, series, step and level;
         <output_prefix>_evaluation_output_interval_metrics: leave-one-window-out coverage, miss rates, MSIS, width,

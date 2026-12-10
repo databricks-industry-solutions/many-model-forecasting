@@ -398,6 +398,24 @@ def test_a_model_whose_scoring_fails_writes_none_of_its_tables(spark_session, mo
     assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
 
 
+def test_a_model_without_forecasts_in_scoring_output_is_an_error(spark_session, monkeypatch, caplog):
+    """
+    A's backtest is calibrated, but scoring_output has no forecasts of its run (its scoring failed in run_forecast):
+    A is an error in the summary, so that a notebook's check of the errors fails, and none of its rows are written.
+    """
+    def scoring(self, model):
+        rows = self.spark.createDataFrame([("s0", model)], "uid string, model string")
+        return rows.filter(F.col("model") != "A")
+
+    with caplog.at_level("ERROR"):
+        out = _two_models(spark_session, monkeypatch, scoring).run()
+    a = out["models"]["A"]
+    assert a["scoring_rows"] == 0 and "no forecasts of run run-a" in a["error"]
+    assert "its scoring failed or did not run" in caplog.text
+    assert "error" not in out["models"]["B"] and out["models"]["B"]["scoring_rows"] == 1
+    assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
+
+
 def test_a_single_backtest_window_warns_that_no_interval_metrics_are_written(spark_session, monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         out = _two_models(spark_session, monkeypatch, windows={"A": 1}).run()
