@@ -493,6 +493,7 @@ class Forecaster:
                 input_example=input_example,
                 name="backtest_model",
                 tags=self.logged_model_tags(model_conf, "backtest"),
+                log_params=False,  # the final model, logged to the same run, already logged them
             )
             mlflow.set_logged_model_tags(
                 model_info.model_id, {"mmf_backtest_model_id": backtest_model_info.model_id})
@@ -627,7 +628,7 @@ class Forecaster:
             else:
                 raise ModelError(f"Unsupported foundation framework: {model_conf['framework']}")
             model_uri = model_info.model_uri
-            metrics = self.backtest_global_model(  # Reuse the same as global
+            self.backtest_global_model(  # Reuse the same as global
                 model=model,
                 train_df=train_df,
                 val_df=val_df,
@@ -635,8 +636,7 @@ class Forecaster:
                 write=True,
                 serverless_predict=self.serverless,
                 model_id=model_info.model_id,
-            )
-            mlflow.log_metric(self.conf["metric"], metrics, model_id=model_info.model_id)
+            )  # with write=True, it logs the backtest metrics to the logged model
             self.logged_model_uris[model_conf["name"]] = model_uri
             mlflow.set_tag("model_name", model.params["name"])
             mlflow.set_tag("run_id", self.run_id)

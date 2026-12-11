@@ -359,7 +359,12 @@ def resolve_source(self, key: str) -> DataFrame:
 
 ## Prediction Intervals
 
-Prediction intervals are optional (`prediction_intervals.enabled`, off by default). They are the intervals that the models produce themselves, for the models that have them. The user-facing description is in the [main README](../README.md#prediction-intervals). This section describes the code.
+MMF produces prediction intervals in two optional steps:
+
+1. **The models' own intervals, from `run_forecast`.** With `prediction_intervals={"enabled": True}` (off by default), the models that can return quantiles (statsforecast, Chronos, TimesFM, Moirai, `SKTimeProphet` and the `FF*` models) return them in every backtest window and at scoring. MMF writes them as the models return them: `forecast_quantiles` in `evaluation_output`, and the interval columns in `scoring_output`. The other models get NULL intervals. The subsections below, up to [Calibrated intervals](#calibrated-intervals-calibrate_intervals), describe this step.
+2. **Calibrated intervals, from `calibrate_intervals`.** A separate function, run after the forecasts on CPU, reads those tables, corrects the models' intervals so that they reach the requested coverage, and builds intervals for the models that have none. It writes its own tables and never modifies the forecast tables. See [Calibrated intervals](#calibrated-intervals-calibrate_intervals).
+
+This section describes the code. The user-facing description is in the [main README](../README.md#prediction-intervals).
 
 ### Modules
 
@@ -393,6 +398,208 @@ score_models      the same quantiles at forecast time -> <target>_quantiles and/
 1. Set `native_intervals: true` for the model in `models_conf.yaml`, and `native_quantiles_supported = True` on its class (a unit test checks that both agree). If the model only predicts some quantile levels, set `native_quantile_range = (min, max)`; if its quantiles come from sample paths, set `samples_hparam` to the hyperparameter holding their number.
 2. When `self.params.native_quantiles` is set, make `predict` (backtest) and `forecast` (scoring) return one column per level of `self.native_levels()`, named with `QUANTILE_COLUMN_PREFIX + quantile_key(q)` from `mmf_sa/intervals/quantiles.py` (e.g. `__q_0.975`), next to the point forecast. `native_levels()` sorts the levels, adds the median, leaves out the levels outside `native_quantile_range`, and logs once about them and about fewer than 100 sample paths; call it on the driver, so that the warnings reach the driver log. A model whose range is only known at prediction time (Chronos) returns NaN for the levels outside it. `ForecastingRegressor.forecast_quantiles` (local models) and `ForecastingRegressor.series_metrics` (global and foundation models) turn the columns into the `forecast_quantiles` map.
 3. Requesting quantiles must not change the point forecast.
+
+### Calibrated intervals (`calibrate_intervals`)
+
+The bands above are the models' own, and their coverage can differ from their level (Chronos-Bolt's 95% band does
+not exist; on M5, AutoETS's 80% band covers 87-88% and SeasonalNaive's 91%). `mmf_sa.calibrate_intervals` calibrates them, and builds
+intervals for the models that have none. It reads only the tables that `run_forecast` writes, and runs as its own job
+on CPU compute after the forecast jobs (Skill 4's orchestrating job), so the GPU jobs only forecast and recalibrating
+never reruns the models.
+
+```python
+from mmf_sa import calibrate_intervals
+
+calibrate_intervals(spark, train_data="cat.sch.uc_train_data", evaluation_output="cat.sch.uc_evaluation_output",
+                    scoring_output="cat.sch.uc_scoring_output", freq="D",
+                    settings={"levels": [80, 95], "output_format": "both"})
+```
+
+#### Modules
+
+| Module | Role |
+|---|---|
+| `mmf_sa/intervals/calibrator.py` | `calibrate_intervals` and `IntervalCalibrator`: run selection, reading the tables, the split of levels between CQR and conformal, writing the three output tables. |
+| `mmf_sa/intervals/conformal.py` | Pure numpy. The math of the calibration, run by `spark.py` in pandas UDFs: scores, conformal quantiles, shrinkage, CQR corrections, bounds and metrics. |
+| `mmf_sa/intervals/spark.py` | The same calibration distributed: exact pooled order statistics in Spark, the per-series combination in `applyInPandas`. Tests check its order statistics against a sort and a rank in numpy, and its fit against the experiment notebook that chose the defaults (`tests/unit/calibration_reference.py`, `test_calibration.py`). |
+| `mmf_sa/intervals/features.py` | Constants of the per-series scale and classes (ABC, XYZ, Syntetos-Boylan), and the user columns of `group_col`. |
+| `mmf_sa/intervals/calibration_config.py` | The calibration settings, their defaults and validation. |
+| `mmf_sa/intervals/calibration_scoring.py` | Applying the corrections to the forecasts (clipping, nesting), and the fallback for series without calibration. |
+
+#### Data flow
+
+```
+latest_runs        each model's latest run in evaluation_output (or models / run_ids)
+features           per series, from train_data before its first backtest window: sigma (in-sample seasonal-naive
+                   MAE), ABC, XYZ and Syntetos-Boylan classes
+per model          the levels with native quantiles in every backtest row -> CQR; the other levels (and models
+                   without native intervals) -> conformal
+                   corrections fitted on all W windows -> <prefix>_evaluation_output_calibration
+                   each window scored with corrections fitted on the other W - 1 -> _interval_metrics
+scoring            corrections applied to the forecasts of scoring_output (their native map for CQR)
+                   -> <prefix>_scoring_output_intervals
+```
+
+#### Scale
+
+Every score is divided by a per-series scale sigma_i, computed from the history before the series' first backtest
+window (missing or non-finite target values count as 0): the in-sample mean absolute error of the seasonal-naive
+forecast (season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data), smoothly floored at 3% of the series'
+level, sigma_i = sqrt(MAE^2 + (0.03 x mean |y|)^2) (`coverage.scale_floor`). The floor changes a scale by less than
+0.5% where the MAE is above 30% of the level, as for nearly every series of intermittent or volatile data, and more
+for series whose MAE is a few percent of their level (M4 monthly, Electricity); a near-constant history no longer
+gives a near-zero scale whose huge scores would set the pool's tail and widen every other series' intervals (see
+`tests/validation/POOLING_VALIDATION.md`, "Scale floor"). Series whose scale is zero (an all-zero history) or not
+finite use the median scale of the others. Scores of different series are then comparable, and can be pooled.
+
+The scores of each model then divide by that scale floored at half the series' own backtest MAE, sigma_f =
+max(sigma_i, 0.5 x mean |y - yhat| over the calibration windows) (`coverage.backtest_scale_floor`), so that a history
+much calmer than the backtest (a series stuck at one value that then moves) cannot give scores that set the pool's
+tail. The floor binds only where the backtest is twice as rough as the history. It is per model, and per fold for the
+leave-one-window-out metrics, which leave their held-out window out of it. The metrics still divide by sigma_i, so
+that they compare across models. See `tests/validation/POOLING_VALIDATION.md`, "Backtest scale floor".
+
+A forecast series without calibration rows (dropped from the calibration for incomplete or non-finite backtest windows,
+or absent from the backtest) gets the model's median correction per level and step, which is in units of the
+calibrated scale, times its own scale. A series dropped from the calibration takes the scale of its history before the
+backtest, floored as the calibrated series' are at `backtest_scale_floor` times its backtest MAE (over its finite
+steps). A series absent from the backtest takes the scale of its last points of `train_data`, which no backtest error
+can floor. Only a series with no usable history uses the median scale.
+
+#### Conformal intervals (models without native intervals)
+
+- **Scores.** e = (y - yhat) / sigma_i for every series, backtest window and horizon step (`score: signed_normalized`;
+  `signed` does not divide by sigma).
+- **Pooled quantiles.** The lower and upper bounds use the alpha/2 and 1 - alpha/2 conformal quantiles of the scores of
+  a pool, per horizon step: the k-th smallest of n scores with k = ceil((n + 1) q) (the split-conformal rank, which
+  guarantees coverage of at least q on exchangeable data). A rank beyond n is clipped to the largest score and flagged
+  `infinite_bound`.
+- **Per-series shrinkage (the default, `coverage.target: series`).** Each series' own quantiles are computed from its
+  scores and shrunk toward the pool's: q_i = lambda q_series + (1 - lambda) q_pool, lambda = W / (W + kappa) with
+  kappa = 10 (`coverage.shrinkage_kappa`), so with 3 windows a series gets 23% weight. With fewer windows than the widest
+  level needs for a finite rank per step (`windows_for_finite_bounds`: 9 at 80%, 39 at 95%), a series' quantiles are
+  computed over all its W x H scores and the pool's step profile is applied as a ratio (`coverage.pool_horizon: auto`):
+  the pool's tail at each step over its tail over all steps, with that denominator floored at 0.1 x the pool's spread
+  and the ratio clipped at 0, so that a pooled tail near zero or a step of the other sign cannot blow up or invert it.
+  Residual tails grow roughly in proportion with the horizon, which a ratio follows; CQR adds its profile instead
+  (its scores are corrections near zero). See `tests/validation/POOLING_VALIDATION.md`, "Step profile".
+  A series' own rank is clipped whenever it has too few scores (W x H < 39 at 95%, e.g. W = 3 and H = 7); its
+  interval is flagged `infinite_bound` only when its pool's tail is clipped too.
+- **Bounds.** yhat + sigma_i q_lo and yhat + sigma_i q_hi.
+- **Other targets.** `marginal` and `group` use the pool's quantiles without per-series shrinkage. `series_scale`
+  shrinks a scale estimate of each series instead of its tail quantiles: scores are divided by
+  c_i = (n_i d_i + kappa d_pool) / ((n_i + kappa) d_pool), d being the mean |e| over the series' n_i = W x H scores and
+  over the pool, before the pool's quantiles are taken; the bounds are yhat + sigma_i c_i q.
+
+#### CQR (models with native intervals)
+
+Conformalized quantile regression (Romano et al., 2019) keeps the native band's shape and corrects its width from its
+misses on the backtest:
+
+- **Scores (`cqr_score: asymmetric`, the default).** One per tail: s_lo = (lo - y) / sigma_i and s_hi = (y - hi) /
+  sigma_i, positive when the actual falls outside the band.
+- **Tail split (`cqr_tail_split: adaptive`).** The lower correction is the 1 - alpha/2 conformal quantile of s_lo. The
+  upper one uses the level 1 - alpha + m_lo (at most 1 - alpha/2), where m_lo is the lower tail's realised miss rate
+  after correction: for non-negative series whose lower bound is clipped at 0, the lower tail rarely misses, and the
+  unused share goes to the upper tail. `equal` gives each tail alpha/2.
+- **Bounds.** lo - sigma_i q_lo and hi + sigma_i q_hi. A negative correction narrows a band that over-covers.
+- **Pool (`cqr_pool: marginal`).** The corrections are pooled over all series, per horizon step, with no per-series
+  shrinkage. `group` pools per `group_col`; `series` shrinks each series' corrections toward its pool, with the weight
+  of the conformal tails above.
+- **Other scores.** `symmetric` uses one score max(lo - y, y - hi) / sigma_i; `scaled` divides |y - yhat| by the native
+  half-width, so the correction is a factor of the band.
+- **Native quantiles at scoring.** The corrections are applied to the forecast's own native band from scoring_output.
+  A level the model has no native quantiles for (outside its native range, NULL in scoring_output) is calibrated with
+  conformal intervals instead, at both calibration and scoring.
+
+#### Clipping and nesting
+
+Bounds are clipped at `clip_lower` (`auto`: 0 when the training target is never negative) and uncrossed. Levels are
+calibrated separately, so scoring widens each wider level to contain the next narrower one (and the native median),
+so that quantiles never cross; this only raises coverage. The interval metrics measure each level before this nesting.
+
+#### Interval metrics
+
+Written per series and backtest window, leave-one-window-out: window j is scored with corrections fitted on the other
+W - 1 windows, so the metrics are out of sample (they need W >= 2).
+
+| Metric | Meaning |
+|---|---|
+| `coverage_<L>` | Share of the window's actuals inside the interval |
+| `miss_lo_<L>`, `miss_hi_<L>` | Shares below the lower and above the upper bound (`coverage + miss_lo + miss_hi = 1`) |
+| `msis_<L>` | Interval score (width + 2/alpha x the misses' distances), scaled by sigma_i; lower is better at equal coverage |
+| `width_<L>` | Mean width, scaled by sigma_i |
+| `scaled_ae` | Mean absolute error of the point forecast, scaled by sigma_i |
+| `wis` | Weighted interval score over all levels and the point forecast, a quantile-based approximation of CRPS. Its point term is \|y - yhat\| of the point forecast, where Bracher et al. (2021) use \|y - median\|: it is the same for the calibrated and the native bands of a model, and exists without a native median, but the values compare with published WIS only for models whose point forecast is their median |
+| `native_*` | The same for the uncorrected native band |
+
+#### Settings and defaults
+
+`calibrate_intervals` takes the data and the tables as arguments (`train_data`, `evaluation_output`, `scoring_output`,
+`group_id`, `date_col`, `target`, `freq`), plus `output_prefix`, `models`, `run_ids` and `use_case`. Everything about the
+calibration goes in `settings`, the calibration block: the same keys as the `prediction_intervals` block of
+`run_forecast`, with `enabled` implied.
+
+| `settings` key | Default | Meaning |
+|---|---|---|
+| `levels` / `quantiles` | `[80, 95]` | The calibrated levels. `quantiles` (central pairs, e.g. `[0.1, 0.5, 0.9]`) replaces `levels` |
+| `method` / `method_by_model` | `auto` | `auto`: CQR on native bands where available, conformal otherwise; or `conformal`, `native` (the band as is), `cqr`. `method_by_model` maps a model to its method |
+| `pool` | `marginal` | `group` pools per `group_col`; `marginal` pools all series in one pool. Applies to the CQR corrections and the conformal scores |
+| `group_col` | `None` | With `pool="group"`: a column of train_data, a list of columns, or `"auto"` for MMF's ABC x XYZ classes. Given without `pool="group"`, or `pool="group"` without it, is an error |
+| `coverage.shrinkage_kappa` | `10` | Strength of the per-series shrinkage toward the pool (conformal tails; CQR corrections with `cqr_pool: series`) |
+| `output_format` | `quantile_map` | Columns of `_scoring_output_intervals`: `quantile_map`, `lo_hi` or `both` |
+| `cqr_pool` | `marginal` | The internal name of `pool`, which also accepts `series` (shrinks the CQR corrections toward the pool). Give `pool` or `cqr_pool`, not both |
+| `coverage` | see `calibration_config` | Advanced: `target`, `group_col` (the internal name of `group_col`), `min_scores_per_group`, `pool_horizon`, `shrinkage_kappa`, `scale_floor` (0.03; 0 for the seasonal-naive MAE alone), `backtest_scale_floor` (0.5; 0 for no floor at the backtest MAE) |
+| `cqr_score`, `cqr_tail_split`, `score`, `clip_lower` | see `calibration_config` | Advanced options of the CQR scores, the tail split, the conformal score and the lower clipping |
+
+`use_case` (an argument, not a setting) calibrates only the rows of one use case, when the forecast tables are shared by
+several (the output tables have no use_case column: give each use case its own `output_prefix`).
+
+The pooling keys are checked together in `calibration_config`: `pool="group"` needs `group_col`, and `group_col` needs
+`pool="group"`. A setting given under both names is an error.
+
+**Why these defaults.** On 2,000 series of M5 and of M4 monthly with 3 backtest windows and the last horizon held out
+(`tests/validation/pi_calibration_coverage.py` and a comparison of per-series targets on its backtests, every model calibrated with conformal
+intervals), the `series` target over one pool reached
+0.76-0.80 held-out coverage at 80% and 0.93-0.95 at 95% for every model, within about half a point of ABC x XYZ pools,
+while `series_scale` under-covered M4 monthly (0.70-0.73 and 0.84-0.86). ABC x XYZ pools (`pool="group",
+group_col="auto"`) were then compared with one pool on 11 datasets (`tests/validation/POOLING_VALIDATION.md`, 3 samples
+of series and 3 or 6 windows). On intermittent demand (M5, Car Parts, Online Retail) they lower the coverage gap of the
+worst-covered decile of series scale by 1-27 points and WIS by 1-6%, mostly for models without native intervals, at
+the same marginal coverage. They change little on smooth volumes (Hospital, London smart meters, Tourism, Electricity),
+and lose 1-10 points of coverage on rates and prices (Traffic occupancy, EPF electricity prices). So one pool stays the
+default, and ABC x XYZ is recommended for intermittent demand only. With `group_col="auto"`, `calibrate_intervals`
+logs a warning when the training target has negative values (like a price) or lies in [0, 1] without being integers
+(like a rate); the result is not changed.
+
+#### Scaling
+
+Nothing that grows with the number of series is collected to the driver. The pooled conformal quantiles are exact
+order statistics of each (fold, pool, step) group of scores:
+
+- A group of up to 1M scores is ranked with `row_number()`, in one task.
+- A larger group, such as the single default pool of many series, is never sorted in one task. `percentile_approx`
+  (accuracy 100,000) brackets each conformal rank within 0.003% of the group's scores on each side. One grouped
+  aggregate then counts the scores below the bracket and collects the few inside it, about 0.006% of the group
+  whatever the ties, and the driver picks the exact order statistic among them. Both steps are distributed
+  aggregates. A rank outside its bracket, beyond `percentile_approx`'s error bound, is ranked with `row_number()`
+  instead, with a warning.
+
+The driver only receives these statistics (pools x steps), the adaptive CQR miss rates and the per-level fallback
+corrections.
+
+**Costs.**
+- **The folds.** The leave-one-window-out folds copy each backtest row once per fold, for every window but its own:
+  with N series, W windows and H steps, the pool statistics read about N x W^2 x H rows (W x H rows per series and
+  W + 1 folds, less the held-out window). That is about 630M rows at 10M series with W = 3 and H = 7.
+- **The ABC and XYZ classes.** They rank every series by volume and by CV in one task, so they are computed only when
+  `group_col` is "auto" or names one of them, and are NULL in `calibration_output` otherwise. The Syntetos-Boylan
+  class needs no ranking and is always computed.
+
+Intermediate results are cached. Where DataFrames cannot be cached (serverless before environment version 5, or
+without the workspace preview that enables caching there), they are written to temporary tables `<prefix>_pi_tmp_*`
+instead, dropped at the end. With the default settings, 1M series x 2 models took 8.2 minutes on 4 x i3.2xlarge, and
+10M series x 2 models 32 minutes on 8 x i3.2xlarge (`tests/validation/pi_scale_calibration.py`; h = 7, 3 windows).
 
 ## Hierarchical Reconciliation
 

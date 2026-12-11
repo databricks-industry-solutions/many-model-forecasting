@@ -82,6 +82,7 @@ Use `AskUserQuestion` to confirm:
 - `catalog` and `schema`
 - `use_case` name
 - **`{forecast_problem_brief}`** — use the brief from Skill 1 if present; if missing (skipped prep or new session), ask the same minimal questions as Skill 1 Step 0b and store a 3–6 line summary **before** running profiling
+- **`{target_kind}`** — `volume`, `rate`, `price` or `other`, from Skill 1 if present; if missing, infer it from the brief as in Skill 1 Step 0b (`volume` when the brief does not say)
 - `freq` (detected frequency from Skill 1, or ask user)
 - `prediction_length` (forecast horizon — needed for series length classification)
 
@@ -97,6 +98,7 @@ AskUserQuestion:
    • Schema: {schema}
    • Use case: {use_case}
    • Forecast brief: {forecast_problem_brief}
+   • Target kind: {target_kind}
    • Frequency: {freq}
    • Prediction length: {prediction_length}
 
@@ -256,6 +258,34 @@ Present the classification summary:
 - High-confidence count and percentage
 - Low-signal count and percentage
 
+### Step 7b: Check the target against `{target_kind}`
+
+The calibrated prediction intervals of Skill 4 can pool series by ABC × XYZ class, which is made for volumes. Check
+that the data matches `{target_kind}`, and count the intermittent series:
+
+```sql
+SELECT
+  AVG(CASE WHEN y < 0 THEN 1.0 ELSE 0.0 END)   AS share_negative,
+  MIN(y) >= 0 AND MAX(y) <= 1                   AS target_in_0_1,
+  MAX(ABS(y - ROUND(y))) = 0                    AS target_integer
+FROM {catalog}.{schema}.{use_case}_train_data
+WHERE y IS NOT NULL AND NOT isnan(y) AND ABS(y) < double('inf');
+
+SELECT
+  AVG(CASE WHEN mean_y <= 0 THEN 1.0 ELSE 0.0 END)                           AS share_series_mean_le_0,
+  AVG(CASE WHEN sb_class IN ('intermittent', 'lumpy') THEN 1.0 ELSE 0.0 END)  AS share_intermittent_or_lumpy
+FROM {catalog}.{schema}.{use_case}_series_profile;
+```
+
+Keep the five values for Step 10, which stores them in `{use_case}_pipeline_config`. `sb_class` is the
+Syntetos-Boylan class of each series (smooth, erratic, intermittent, lumpy), with the thresholds of the calibration's
+classes. All-zero series count in `share_series_mean_le_0`.
+
+When `{target_kind}` is `volume` and the data contradicts it, the data wins, without asking: set `{target_kind}` to
+`price` when `share_negative > 0`, or to `rate` when `target_in_0_1` is true and `target_integer` is false (fractions
+between 0 and 1). Counts that are only 0 or 1 are integers, and stay `volume`. Add one line to the classification
+summary, e.g. "The target has negative values, so it is treated as a price, not a volume."
+
 ### Step 8: Present model recommendations
 
 ```sql
@@ -385,6 +415,12 @@ SELECT
   NULL AS non_forecastable_models,
   {n_forecastable} AS n_forecastable,
   {n_non_forecastable} AS n_non_forecastable,
+  '{target_kind}' AS target_kind,
+  {share_negative} AS share_negative,
+  {target_in_0_1} AS target_in_0_1,
+  {target_integer} AS target_integer,
+  {share_series_mean_le_0} AS share_series_mean_le_0,
+  {share_intermittent_or_lumpy} AS share_intermittent_or_lumpy,
   CURRENT_TIMESTAMP() AS created_at
 ```
 
@@ -507,6 +543,12 @@ SELECT
   NULL AS non_forecastable_models,
   {n_forecastable} AS n_forecastable,
   {n_non_forecastable} AS n_non_forecastable,
+  '{target_kind}' AS target_kind,
+  {share_negative} AS share_negative,
+  {target_in_0_1} AS target_in_0_1,
+  {target_integer} AS target_integer,
+  {share_series_mean_le_0} AS share_series_mean_le_0,
+  {share_intermittent_or_lumpy} AS share_intermittent_or_lumpy,
   CURRENT_TIMESTAMP() AS created_at
 ```
 
@@ -605,6 +647,12 @@ SELECT
   '{non_forecastable_models_str}' AS non_forecastable_models,
   {n_forecastable} AS n_forecastable,
   {n_non_forecastable} AS n_non_forecastable,
+  '{target_kind}' AS target_kind,
+  {share_negative} AS share_negative,
+  {target_in_0_1} AS target_in_0_1,
+  {target_integer} AS target_integer,
+  {share_series_mean_le_0} AS share_series_mean_le_0,
+  {share_intermittent_or_lumpy} AS share_intermittent_or_lumpy,
   CURRENT_TIMESTAMP() AS created_at
 ```
 
@@ -657,6 +705,7 @@ AskUserQuestion:
 | **Signal-to-Noise Ratio** | `mean(y)² / var(y)` | native pandas |
 | **Sparsity** | Fraction of zero or near-zero values | native pandas |
 | **Coefficient of Variation** | `std(y) / mean(y)` | native pandas |
+| **Syntetos-Boylan class** | ADI = observations / non-zero observations, CV² = squared CV of the non-zero values; smooth (ADI < 1.32, CV² < 0.49), erratic (ADI < 1.32), intermittent (CV² < 0.49), lumpy | native numpy |
 | **Series Length** | Number of observations | native pandas |
 
 ## Classification Logic
@@ -701,6 +750,10 @@ Low-Signal (Non-Forecastable):
 | `snr` | DOUBLE | Signal-to-noise ratio |
 | `sparsity` | DOUBLE | Fraction of zero values |
 | `cv` | DOUBLE | Coefficient of variation |
+| `mean_y` | DOUBLE | Mean of the target |
+| `adi` | DOUBLE | Average demand interval: observations per non-zero observation |
+| `cv2` | DOUBLE | Squared coefficient of variation of the non-zero values |
+| `sb_class` | STRING | Syntetos-Boylan class: `smooth`, `erratic`, `intermittent` or `lumpy` |
 | `forecastability_class` | STRING | `high_confidence` or `low_signal` |
 | `recommended_models` | STRING | Comma-separated model names |
 | `model_types_needed` | STRING | `local`, `local,foundation`, etc. |
@@ -715,6 +768,12 @@ Low-Signal (Non-Forecastable):
 | `non_forecastable_models` | STRING | Comma-separated model names (null if not `separate_job`) |
 | `n_forecastable` | INT | Count of high-confidence series |
 | `n_non_forecastable` | INT | Count of low-signal series |
+| `target_kind` | STRING | `volume`, `rate`, `price` or `other` (Skill 1, checked at Step 7b) |
+| `share_negative` | DOUBLE | Share of negative target values |
+| `target_in_0_1` | BOOLEAN | Every target value is between 0 and 1 |
+| `target_integer` | BOOLEAN | Every target value is an integer |
+| `share_series_mean_le_0` | DOUBLE | Share of series whose mean is 0 or less (all-zero series included) |
+| `share_intermittent_or_lumpy` | DOUBLE | Share of series whose `sb_class` is `intermittent` or `lumpy` |
 | `created_at` | TIMESTAMP | When the config was created |
 
 **Table** (conditional): `<catalog>.<schema>.{use_case}_train_data_forecastable`

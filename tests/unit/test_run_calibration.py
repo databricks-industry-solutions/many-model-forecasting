@@ -1,0 +1,368 @@
+"""Unit tests for one model's calibration (prediction intervals), on the Spark path (calibrate_model_spark).
+
+Tests cover:
+- the default series target over one pool, the series_scale option (each series' scale shrunk
+  toward the pool; per group, steps pooled for small pools), the former settings, method resolution (conformal, CQR, native, fallbacks), per-model methods
+  (method_by_model), clipping, and leave-one-window-out metrics
+- The user group columns
+- Unsupported settings
+- pool_horizon "auto": pools a series' horizon steps below the windows the widest level needs (39 at 95%)
+"""
+import numpy as np
+import pytest
+from omegaconf import OmegaConf
+
+from mmf_sa.intervals.calibration_config import resolve_prediction_intervals_conf
+from mmf_sa.intervals.conformal import (
+    finalize_bounds, fit_plan, interval_metrics, residual_bounds, tail_quantiles, windows_for_finite_bounds,
+    wis_from_metrics,
+)
+from mmf_sa.intervals.features import group_columns, uses_abc_xyz
+from mmf_sa.exceptions import ConfigurationError
+
+from .calibration_reference import spark_fit
+
+SPARK = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _spark(spark_session):
+    global SPARK
+    spark_session.conf.set("spark.sql.execution.arrow.pyspark.enabled", "true")
+    spark_session.conf.set("spark.sql.shuffle.partitions", "4")
+    SPARK = spark_session
+    yield
+    SPARK = None
+
+
+def fit(y, yhat, sigma, pi_conf, labels=None, native=None, clip_lower=None, model="m"):
+    """calibrate_model_spark on backtest cubes (N, W, H): its results by level (spark_fit)."""
+    return spark_fit(SPARK, y, yhat, sigma, pi_conf, labels=labels, native=native, clip_lower=clip_lower,
+                     model=model)[0]
+
+
+def _pi(**overrides):
+    # Without the backtest scale floor: the hand computations here use the history scale (the floor is tested in
+    # test_numerical_edge_cases.py).
+    base = {"coverage": {"min_scores_per_group": 1, "backtest_scale_floor": 0.0}}
+    for k, v in overrides.items():
+        if k == "coverage":
+            base["coverage"].update(v)
+        else:
+            base[k] = v
+    return resolve_prediction_intervals_conf(base)
+
+
+def _marginal(scores, level):
+    """One pool's conformal quantiles per step of scores (N, W, H), by hand: the conformal ranks over the N x W scores
+    of each step (conformal.tail_quantiles), for every series (N, H)."""
+    n, _, h = scores.shape
+    q_lo, q_hi, _ = tail_quantiles(scores.reshape(-1, h), level)
+    return np.broadcast_to(q_lo, (n, h)), np.broadcast_to(q_hi, (n, h))
+
+
+# The settings of the calibration before marginal pooling became the default: ABC x XYZ groups, tail quantiles shrunk
+# toward the group's. The golden tests of test_calibration.py check them against the research notebook.
+FORMER = {"cqr_pool": "group", "coverage": {"target": "series", "group_col": "auto"}}
+
+
+@pytest.fixture(scope="module")
+def cubes():
+    rng = np.random.default_rng(3)
+    n, w, h = 30, 4, 5
+    yhat = rng.gamma(2.0, 2.0, (n, w, h))
+    y = np.maximum(yhat + rng.normal(0, 2, (n, w, h)), 0)
+    sigma = rng.uniform(0.5, 2.0, n)
+    labels = np.array(["A"] * 10 + ["B"] * 20, dtype=object)
+    native = {lv: (yhat - 2.5 * lv / 80, yhat + 2.5 * lv / 80) for lv in (80, 95)}
+    return y, yhat, sigma, labels, native
+
+
+def test_default_conformal_shrinks_each_series_tails_toward_one_pool(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    res = fit(y, yhat, sigma, _pi(), labels=labels, clip_lower=0.0)
+    r = res[80]
+    assert (r["method"], r["score"], r["target"]) == ("conformal", "signed_normalized", "series")
+    assert r["shrinkage_weight"] == pytest.approx(4 / 14)
+    # The labels are not used without group_col: one pool.
+    np.testing.assert_array_equal(fit(y, yhat, sigma, _pi(), labels=None, clip_lower=0.0)[80]["q_hi"],
+                                  r["q_hi"])
+
+
+def test_series_scale_shrinks_each_series_scale_toward_one_pool(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    res = fit(y, yhat, sigma, _pi(coverage={"target": "series_scale"}), labels=labels, clip_lower=0.0)
+    r = res[80]
+    assert (r["method"], r["score"], r["target"]) == ("conformal", "signed_normalized", "series_scale")
+    # By hand: c_i = (n d_i + kappa d) / ((n + kappa) d), n = W H = 20; quantiles of e / c_i per step over all series.
+    e = (y - yhat) / sigma[:, None, None]
+    d_i, d = np.abs(e).reshape(30, -1).mean(axis=1), np.abs(e).mean()
+    c = (20 * d_i + 10 * d) / (30 * d)
+    q_lo, q_hi = _marginal(e / c[:, None, None], 80)
+    np.testing.assert_allclose(r["q_lo"], q_lo * c[:, None], rtol=1e-12)
+    np.testing.assert_allclose(r["q_hi"], q_hi * c[:, None], rtol=1e-12)
+    assert r["shrinkage_weight"] == pytest.approx(20 / 30)
+
+
+def test_series_scale_per_group_and_steps_pooled_when_a_pool_is_too_small(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    scale = {"target": "series_scale", "group_col": "auto"}
+    res = fit(y, yhat, sigma, _pi(coverage=scale), labels=labels, clip_lower=0.0)
+    e = (y - yhat) / sigma[:, None, None]
+    for g, rows in (("A", slice(0, 10)), ("B", slice(10, 30))):
+        sub = e[rows]
+        d_i, d = np.abs(sub).reshape(len(sub), -1).mean(axis=1), np.abs(sub).mean()
+        c = (20 * d_i + 10 * d) / (30 * d)
+        scaled = sub / c[:, None, None]
+        # 95% needs 39 scores per step: A has 10 x 4 = 40 per step, B 80, so both keep their step profile at 95%.
+        q_lo, q_hi = _marginal(scaled, 95)
+        np.testing.assert_allclose(res[95]["q_hi"][rows], q_hi * c[:, None], rtol=1e-12, err_msg=g)
+    # With 3 windows, A has 30 scores per step: too few at 95%, so it uses its quantiles over all 5 steps.
+    res3 = fit(y[:, :3], yhat[:, :3], sigma, _pi(coverage=scale, levels=[95]), labels=labels,
+                           clip_lower=0.0)
+    q = res3[95]["q_hi"][:10]
+    assert np.isfinite(q).all() and np.allclose(q / q[:, :1], 1.0)  # no step profile: the same quantile per step
+
+
+@pytest.mark.parametrize("overrides, pool", [({}, "marginal"), (FORMER, "group")])
+def test_auto_uses_cqr_with_native_bands(cubes, overrides, pool):
+    y, yhat, sigma, labels, native = cubes
+    res = fit(y, yhat, sigma, _pi(**overrides), labels=labels, native=native, clip_lower=0.0)
+    r = res[95]
+    assert (r["method"], r["score"], r["target"]) == ("cqr", "asymmetric", pool)
+    assert r["shrinkage_weight"] is None
+    assert set(r["native_metrics"]) == {"coverage", "miss_lo", "miss_hi", "msis", "width"}
+
+
+def test_method_conformal_ignores_native_bands(cubes):
+    y, yhat, sigma, labels, native = cubes
+    res = fit(y, yhat, sigma, _pi(method="conformal"), labels=labels, native=native)
+    assert res[80]["method"] == "conformal"
+    assert res[80]["native_metrics"]  # the native band is still reported
+
+
+def test_method_native_keeps_bands(cubes):
+    y, yhat, sigma, labels, native = cubes
+    res = fit(y, yhat, sigma, _pi(method="native"), labels=labels, native=native, clip_lower=0.0)
+    r = res[80]
+    assert r["method"] == "native"
+    assert r["q_lo"].shape == r["q_hi"].shape == (30, 5)
+    assert not r["q_lo"].any() and not r["q_hi"].any()
+    for k in r["metrics"]:
+        np.testing.assert_allclose(r["metrics"][k], r["native_metrics"][k])
+
+
+@pytest.mark.parametrize("method", ["native", "cqr"])
+def test_native_methods_fall_back_without_bands(cubes, method, caplog):
+    y, yhat, sigma, labels, _ = cubes
+    with caplog.at_level("WARNING"):
+        res = fit(y, yhat, sigma, _pi(method=method), labels=labels)
+    assert res[80]["method"] == "conformal"
+    assert "falling back" in caplog.text
+
+
+def test_method_by_model_sets_the_method_of_each_model(cubes):
+    y, yhat, sigma, labels, native = cubes
+    pi = _pi(method="conformal", method_by_model={"Chronos2": "cqr", "StatsForecastAutoETS": "native"})
+
+    def method(model):
+        return fit(y, yhat, sigma, pi, labels=labels, native=native, clip_lower=0.0,
+                                   model=model)[95]["method"]
+
+    assert method("Chronos2") == "cqr"
+    assert method("StatsForecastAutoETS") == "native"
+    assert method("StatsForecastAutoArima") == "conformal"  # not listed: the method of the block
+    assert method(None) == "conformal"
+
+
+def test_method_by_model_matches_the_global_method_it_names(cubes):
+    y, yhat, sigma, labels, native = cubes
+    per_model = fit(y, yhat, sigma, _pi(method="conformal", method_by_model={"m": "cqr"}),
+                                    labels=labels, native=native, clip_lower=0.0, model="m")
+    global_cqr = fit(y, yhat, sigma, _pi(method="cqr"), labels=labels, native=native, clip_lower=0.0)
+    for level in per_model:
+        np.testing.assert_array_equal(per_model[level]["q_lo"], global_cqr[level]["q_lo"])
+        np.testing.assert_array_equal(per_model[level]["q_hi"], global_cqr[level]["q_hi"])
+
+
+def test_method_by_model_native_falls_back_without_bands(cubes, caplog):
+    y, yhat, sigma, labels, _ = cubes
+    pi = _pi(method="auto", method_by_model={"Chronos2": "native"})
+    with caplog.at_level("WARNING"):
+        res = fit(y, yhat, sigma, pi, labels=labels, model="Chronos2")
+    assert res[80]["method"] == "conformal"
+    assert "falling back" in caplog.text and "Chronos2" in caplog.text
+
+
+def test_a_pooled_tail_near_zero_with_a_step_of_the_other_sign_keeps_the_intervals_bounded():
+    """
+    Intermittent-like scores: at 80%, the pool's lower tail over both steps is 1e-6 (its 24th smallest of 240), the
+    lower tail of step 1 is -1 (12th smallest of 120) and that of step 2 is 1e-6. The step profile -1 / 1e-6 would
+    scale the series' tails by -1e6; floored and clipped, they stay within the range of the scores.
+    """
+    rng = np.random.default_rng(4)
+    n, w = 40, 3
+    steps = []
+    for low in (-1.0, 1e-6):
+        values = np.concatenate([np.full(12, low), rng.uniform(1.0, 3.0, n * w - 12)])
+        steps.append(rng.permutation(values).reshape(n, w))
+    e = np.stack(steps, axis=2)
+    r = fit(e, np.zeros_like(e), np.ones(n), _pi(method="conformal", levels=[80]))[80]
+    assert r["target"] == "series"
+    assert np.isfinite(r["q_lo"]).all() and np.isfinite(r["q_hi"]).all()
+    assert np.abs(r["q_lo"]).max() < 3.0 and np.abs(r["q_hi"]).max() < 3.0
+
+
+@pytest.mark.parametrize("n_series, flagged", [(30, False), (4, True)])
+def test_infinite_bound_only_when_the_pool_tail_is_clipped_too(n_series, flagged):
+    """
+    The default series target, W = 3 and H = 7: every series' own 95% rank over its 21 scores is clipped (39 needed).
+    30 series give the pool 90 scores per step, a finite tail: no series is flagged. 4 series give it 12: all are.
+    """
+    rng = np.random.default_rng(15)
+    e = rng.normal(0, 1, (n_series, 3, 7))
+    r = fit(e, np.zeros_like(e), np.ones(n_series), _pi(method="conformal", levels=[95]))[95]
+    assert r["target"] == "series"
+    np.testing.assert_array_equal(r["infinite"], np.full(n_series, flagged))
+
+
+def test_leave_one_window_out_metrics(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    pi = _pi(coverage={"target": "group", "group_col": "auto"})
+    res = fit(y, yhat, sigma, pi, labels=labels, clip_lower=0.0)
+    m = res[80]["metrics"]
+    assert m["coverage"].shape == (30, 4)
+    # Window 2 is scored with quantiles calibrated on windows 0, 1 and 3 only.
+    rest = [0, 1, 3]
+    fold = fit(y[:, rest], yhat[:, rest], sigma, pi, labels=labels, clip_lower=0.0)[80]
+    q_lo, q_hi = fold["q_lo"], fold["q_hi"]
+    lo, hi = finalize_bounds(*residual_bounds(yhat[:, 2:3], sigma, q_lo, q_hi), 0.0)
+    expected = interval_metrics(y[:, 2:3], lo, hi, sigma, 80)
+    for k in expected:
+        np.testing.assert_allclose(m[k][:, 2], expected[k])
+
+
+def test_single_window_has_no_metrics(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    res = fit(y[:, :1], yhat[:, :1], sigma, _pi(coverage={"target": "marginal"}))
+    assert res[80]["metrics"] == {}
+
+
+def test_signed_score_is_unscaled(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    res = fit(y, yhat, sigma, _pi(score="signed", coverage={"target": "marginal"}))
+    # Signed scores are y - yhat, whatever sigma: as normalized scores with sigma = 1.
+    _, q_hi = _marginal(y - yhat, 80)
+    np.testing.assert_array_equal(res[80]["q_hi"], q_hi)
+
+
+def test_quantiles_setting_calibrates_their_central_levels(cubes):
+    y, yhat, sigma, labels, _ = cubes
+    res = fit(y, yhat, sigma, _pi(quantiles=[0.05, 0.5, 0.95]), labels=labels)
+    assert set(res) == {90}
+
+
+def test_recency_decay_is_not_a_setting():
+    """Not implemented, so not accepted: an unknown key, as any other."""
+    with pytest.raises(ConfigurationError, match="Unknown key.*recency_decay"):
+        _pi(recency_decay=0.9)
+
+
+@pytest.mark.parametrize("overrides, message", [
+    ({"pool": "series"}, "pool must be"),
+    ({"pool": "group"}, "pool='group' needs group_col"),
+    ({"group_col": "auto"}, "group_col needs pool='group'"),
+    ({"pool": "marginal", "group_col": "auto"}, "group_col needs pool='group'"),
+    ({"pool": "marginal", "coverage": {"group_col": "auto"}}, "pool='group' needs group_col"),
+    ({"pool": "group", "cqr_pool": "group", "group_col": "auto"}, "pool or cqr_pool"),
+    ({"pool": "group", "group_col": "auto", "coverage": {"group_col": "auto"}}, "group_col or coverage.group_col"),
+])
+def test_pooling_names_are_checked_together(overrides, message):
+    with pytest.raises(ConfigurationError, match=message):
+        resolve_prediction_intervals_conf(overrides)
+
+
+@pytest.mark.parametrize("overrides, cqr_pool, group_col", [
+    ({}, "marginal", None),
+    ({"pool": "marginal"}, "marginal", None),
+    ({"pool": "group", "group_col": "auto"}, "group", "auto"),
+    ({"pool": "group", "group_col": ["store", "sku"]}, "group", ["store", "sku"]),
+    ({"cqr_pool": "series"}, "series", None),
+    ({"coverage": {"group_col": "auto"}}, "marginal", "auto"),  # the internal names: conformal per group only
+])
+def test_pooling_names_map_to_the_internal_settings(overrides, cqr_pool, group_col):
+    pi = OmegaConf.to_container(resolve_prediction_intervals_conf(overrides))
+    assert (pi["cqr_pool"], pi["coverage"]["group_col"]) == (cqr_pool, group_col)
+    assert "pool" not in pi and "group_col" not in pi
+
+
+@pytest.mark.parametrize("group_col, uses", [(None, False), ("auto", True), ("sb_class", False), ("abc_class", True),
+                                             (["store", "xyz_class"], True), (["store", "sb_class"], False)])
+def test_uses_abc_xyz(group_col, uses):
+    assert uses_abc_xyz(_pi(coverage={"group_col": group_col})) is uses
+
+
+def test_group_columns():
+    """The user columns of train_data that group_col names; MMF's own classes are computed, not read."""
+    assert group_columns(_pi()) == []
+    assert group_columns(_pi(coverage={"group_col": "auto"})) == []
+    assert group_columns(_pi(coverage={"group_col": ["store", "abc_class"]})) == ["store"]
+
+
+def test_wis_and_scaled_ae_are_computed_from_the_level_metrics(cubes):
+    y, yhat, sigma, labels, native = cubes
+    res = fit(y, yhat, sigma, _pi(), labels=labels, native=native, clip_lower=0.0)
+    lf = res[80]["level_free"]
+    ae = np.abs(y - yhat).mean(axis=2) / sigma[:, None]
+    np.testing.assert_allclose(lf["scaled_ae"], ae)
+    np.testing.assert_allclose(lf["wis"], wis_from_metrics(
+        ae, {lv: res[lv]["metrics"]["msis"] for lv in (80, 95)}, [80, 95]))
+    np.testing.assert_allclose(lf["native_wis"], wis_from_metrics(
+        ae, {lv: res[lv]["native_metrics"]["msis"] for lv in (80, 95)}, [80, 95]))
+    # One level: wis = (0.5 * scaled_ae + alpha / 2 * msis) / 1.5, with alpha = 0.2 at 80%.
+    one = fit(y, yhat, sigma, _pi(levels=[80]), labels=labels, clip_lower=0.0)[80]
+    np.testing.assert_allclose(one["level_free"]["wis"], (0.5 * ae + 0.1 * one["metrics"]["msis"]) / 1.5)
+
+
+# --- pool_horizon "auto" ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("level, windows", [(80, 9), (90, 19), (95, 39), (99, 199)])
+def test_windows_for_finite_bounds(level, windows):
+    assert windows_for_finite_bounds(level) == windows
+
+
+def _many_windows(w, seed=4):
+    rng = np.random.default_rng(seed)
+    n, h = 12, 3
+    yhat = rng.gamma(2.0, 2.0, (n, w, h))
+    y = np.maximum(yhat + rng.normal(0, 2, (n, w, h)), 0)
+    return y, yhat, rng.uniform(0.5, 2.0, n), np.array(["A"] * 6 + ["B"] * 6, dtype=object)
+
+
+def test_auto_pools_the_horizon_below_the_windows_the_widest_level_needs():
+    # 20 windows are enough for 80% and 90% per step, not for 95%: auto pools, so the 95% bounds stay finite.
+    y, yhat, sigma, labels = _many_windows(20)
+    series = {"target": "series", "group_col": "auto"}
+    auto = fit(y, yhat, sigma, _pi(method="conformal", coverage=series), labels=labels)
+    per_step = fit(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": False}),
+                               labels=labels)
+    pooled = fit(y, yhat, sigma, _pi(method="conformal", coverage={**series, "pool_horizon": True}),
+                             labels=labels)
+    # Per step, each series' own 95% rank (20 scores) is clipped, but not its pool's (240 scores): no flag either way.
+    assert not auto[95]["infinite"].any() and not per_step[95]["infinite"].any()
+    assert not np.array_equal(per_step[95]["q_hi"], auto[95]["q_hi"])
+    for lv in (80, 95):
+        np.testing.assert_array_equal(auto[lv]["q_hi"], pooled[lv]["q_hi"])
+
+
+def test_auto_follows_the_widest_calibrated_level():
+    assert fit_plan(_pi(method="conformal"), has_band=False)["pool_windows"] == 39
+    assert fit_plan(_pi(method="conformal", levels=[80]), has_band=False)["pool_windows"] == 9
+    # With only an 80% level, 12 windows are enough per step: auto does not pool.
+    y, yhat, sigma, labels = _many_windows(12)
+    series = {"target": "series", "group_col": "auto"}
+    auto = fit(y, yhat, sigma, _pi(method="conformal", levels=[80], coverage=series), labels=labels)
+    per_step = fit(y, yhat, sigma, _pi(method="conformal", levels=[80],
+                                                   coverage={**series, "pool_horizon": False}), labels=labels)
+    np.testing.assert_array_equal(auto[80]["q_hi"], per_step[80]["q_hi"])
