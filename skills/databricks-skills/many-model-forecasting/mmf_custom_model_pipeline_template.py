@@ -1,8 +1,8 @@
-"""Template (MMF Skill 8, 8-plug-custom-model.md): a custom MMF *global* model, pluggable without forking MMF.
+"""Template (MMF Skill 7, 7-plug-custom-model.md): a custom MMF *global* model, pluggable without forking MMF.
 
 Save as ``{package}/pipeline.py`` (with an empty ``{package}/__init__.py``), rename ``MyGlobalModel`` and replace the
 parts marked ``# CUSTOMIZE``. The plumbing (predict / forecast / calculate_metrics / register / pyfunc) follows the
-contract table of Skill 8 Step 3 and is covered by ``mmf_custom_model_tests_template.py``.
+contract table of Skill 7 Step 3 and is covered by ``mmf_custom_model_tests_template.py``.
 
 Example model shipped here: a direct multi-horizon regressor. One scikit-learn ``HistGradientBoostingRegressor`` per
 horizon step k, trained on features known at the forecast origin:
@@ -10,7 +10,7 @@ horizon step k, trained on features known at the forecast origin:
 - calendar features of the target period,
 - static attributes of the series,
 - optional *model-private* inputs ``{name}__LAG{k}``: a value for period t that was known k periods before t
-  (e.g. a forecast from an external system, issued at t - k). See Skill 8 Step 2.
+  (e.g. a forecast from an external system, issued at t - k). See Skill 7 Step 2.
 """
 
 from __future__ import annotations

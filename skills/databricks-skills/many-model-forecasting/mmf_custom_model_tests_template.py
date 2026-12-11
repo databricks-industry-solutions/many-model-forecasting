@@ -1,4 +1,4 @@
-"""MMF Skill 8 template: contract tests for a custom MMF global model. Save as ``tests/test_contract.py`` next to
+"""MMF Skill 7 template: contract tests for a custom MMF global model. Save as ``tests/test_contract.py`` next to
 ``{package}/`` and run ``python -m pytest tests``.
 
 Spark-free: the tests drive MMF's own ModelRegistry, the inherited backtest loop and the MLflow pyfunc path, the same

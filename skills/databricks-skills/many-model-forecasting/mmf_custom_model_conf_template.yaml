@@ -1,4 +1,4 @@
-# MMF Skill 8 template: save as {package}/models_conf.yaml.
+# MMF Skill 7 template: save as {package}/models_conf.yaml.
 # Entries merged into MMF's model registry: run_forecast(conf={"models": load_models_conf()}, active_models=[...]).
 # MMF imports `module` and instantiates `model_class(params)`; run-level keys (group_id, date_col, target, freq,
 # prediction_length, ...) are promoted into params automatically.

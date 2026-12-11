@@ -35,7 +35,7 @@ EXPECTED_FILES = [
     "mmf_prep_notebook_template.ipynb",
     "mmf_post_process_notebook_template.ipynb",
     "mmf_reconciliation_notebook_template.ipynb",
-    "8-plug-custom-model.md",
+    "7-plug-custom-model.md",
     "mmf_custom_model_notebook_template.ipynb",
     "mmf_custom_model_pipeline_template.py",
     "mmf_custom_model_conf_template.yaml",

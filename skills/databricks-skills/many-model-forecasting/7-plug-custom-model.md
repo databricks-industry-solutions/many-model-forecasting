@@ -16,7 +16,7 @@ built-in classes when only the custom model should run.
 
 ## Gate Registry
 
-`8.0` workspace context · `8.1` model classification · `8.2` data contract · `8.4` baselines · `8.6` job submission · `8.T` transition
+`7.0` workspace context · `7.1` model classification · `7.2` data contract · `7.4` baselines · `7.6` job submission · `7.T` transition
 
 ## Preconditions
 
