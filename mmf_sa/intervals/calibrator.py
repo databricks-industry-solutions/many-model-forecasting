@@ -100,23 +100,18 @@ class IntervalCalibrator:
     def latest_runs(self) -> Dict[str, Dict[str, Any]]:
         """
         The run to calibrate for each model: run_ids[model] if given, else the model's latest run in
-        evaluation_output, by run_date. Within a run, the latest run_date (a re-run with the same run_id appends)
-        and one metric_name (the backtest rows repeat per metric). Models not in `models` are left out, and so are
-        the rows of other use cases than settings.use_case.
-        Returns: {model: {"run_id", "run_date", "metric_name"}}.
+        evaluation_output, by run_date. Within a run, the latest run_date: a re-run with the same run_id appends, and
+        each append (one Forecaster) has its own run_date, so the rows at that run_date are one backtest, whatever
+        its metric. Models not in `models` are left out, and so are the rows of other use cases than
+        settings.use_case.
+        Returns: {model: {"run_id", "run_date"}}.
         """
         ev = self.use_case_rows(self.spark.table(self.settings.evaluation_output))
         models, run_ids = self.settings.models, self.settings.run_ids or {}
         if models:
             ev = ev.filter(col("model").isin(list(models)))
-        # One row per append (model, run_id, run_date): the metric_name is taken from the latest append of a run, so
-        # that a re-run with another metric does not pair its run_date with an older append's metric.
-        appends = ev.groupBy("model", "run_id", "run_date").agg(min("metric_name").alias("metric_name")).collect()
-        runs = {}
-        for r in appends:
-            key = (r["model"], r["run_id"])
-            if key not in runs or r["run_date"] > runs[key]["run_date"]:
-                runs[key] = {"run_id": r["run_id"], "run_date": r["run_date"], "metric_name": r["metric_name"]}
+        runs = {(r["model"], r["run_id"]): {"run_id": r["run_id"], "run_date": r["run_date"]}
+                for r in ev.groupBy("model", "run_id").agg(max("run_date").alias("run_date")).collect()}
         chosen = {}
         for (model, run_id), run in runs.items():
             wanted = run_ids.get(model)
@@ -136,8 +131,7 @@ class IntervalCalibrator:
         """The model's backtest rows of its run: series (string), window, forecast, actual and native quantiles."""
         gid = self.settings.group_id
         ev = self.use_case_rows(self.spark.table(self.settings.evaluation_output)).filter(
-            (col("model") == model) & (col("run_id") == run["run_id"]) & (col("run_date") == lit(run["run_date"]))
-            & (col("metric_name") == run["metric_name"]))
+            (col("model") == model) & (col("run_id") == run["run_id"]) & (col("run_date") == lit(run["run_date"])))
         cols = [col(gid).cast(StringType()).alias(gid), "backtest_window_start_date", "forecast", "actual"]
         if NATIVE_FIELD in ev.columns:
             cols.append(NATIVE_FIELD)

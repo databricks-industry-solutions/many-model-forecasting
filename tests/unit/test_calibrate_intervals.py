@@ -239,7 +239,7 @@ def test_series_without_calibration_rows_get_intervals_at_their_own_scale(spark)
     uid = uuid.uuid4().hex[:8]
     sc_view, ev_view, prefix = f"pi_fb_sc_{uid}", f"pi_fb_ev_{uid}", f"default.pi_fb_{uid}"
     calibrated = ["s0", "s1", "s2", "s3"]
-    run = {"run_id": "r", "run_date": datetime(2024, 4, 1), "metric_name": "rmse"}
+    run = {"run_id": "r", "run_date": datetime(2024, 4, 1)}
     ds = datetime(2024, 4, 8)
     sc = [(sid, ds, [10.0, 10.0, 10.0], "M", "r", run["run_date"])
           for sid in calibrated + ["big", "rough", "new", "nohist"]]
@@ -356,8 +356,8 @@ def _two_models(spark_session, monkeypatch, scoring=None, windows=None):
     real.
     """
     prefix = f"default.pi_bug3_{uuid.uuid4().hex[:8]}"
-    runs = {"A": {"run_id": "run-a", "run_date": datetime(2024, 1, 2), "metric_name": "rmse"},
-            "B": {"run_id": "run-b", "run_date": datetime(2024, 1, 2), "metric_name": "rmse"}}
+    runs = {"A": {"run_id": "run-a", "run_date": datetime(2024, 1, 2)},
+            "B": {"run_id": "run-b", "run_date": datetime(2024, 1, 2)}}
     backtest = spark_session.createDataFrame([("s0", datetime(2024, 1, 1))],
                                              "uid string, backtest_window_start_date timestamp")
     monkeypatch.setattr(IntervalCalibrator, "latest_runs", lambda self: runs)
@@ -490,16 +490,15 @@ def test_a_model_without_forecasts_in_scoring_output_is_an_error(spark_session, 
     assert _rows_by_model(spark_session, out) == {"calibration": ["B"], "metrics": ["B"], "scoring": ["B"]}
 
 
-def test_latest_runs_takes_the_metric_of_the_latest_append_of_a_run(spark_session):
+def test_latest_runs_ignores_the_metric(spark_session):
     """
-    run-a was first written with mape, then re-run under the same run_id with rmse only: its metric_name must be rmse,
-    from its latest append. min(metric_name) over the whole run gave mape, which matches no row at the latest run_date,
-    so the model had no series to calibrate. run-b, older, is not chosen; run_ids picks it.
+    run-a was first written with mape, then re-run under the same run_id with rmse: its latest run_date is chosen,
+    whatever the metric, and the run carries no metric_name (the bands do not depend on it). run-b, older, is not
+    chosen; run_ids picks it.
     """
     view = f"pi_runs_{uuid.uuid4().hex[:8]}"
     rows = [("A", "run-a", datetime(2024, 1, 1), "mape"), ("A", "run-a", datetime(2024, 2, 1), "rmse"),
-            ("A", "run-b", datetime(2023, 12, 1), "rmse"), ("B", "run-c", datetime(2024, 1, 5), "smape"),
-            ("B", "run-c", datetime(2024, 1, 5), "rmse")]
+            ("A", "run-b", datetime(2023, 12, 1), "rmse"), ("B", "run-c", datetime(2024, 1, 5), "smape")]
     spark_session.createDataFrame(rows, "model string, run_id string, run_date timestamp, metric_name string") \
         .createOrReplaceTempView(view)
 
@@ -511,9 +510,9 @@ def test_latest_runs_takes_the_metric_of_the_latest_append_of_a_run(spark_sessio
 
     try:
         got = runs()
-        assert got["A"] == {"run_id": "run-a", "run_date": datetime(2024, 2, 1), "metric_name": "rmse"}
-        assert got["B"]["metric_name"] == "rmse"  # one append with two metrics: the first by name
-        assert runs({"A": "run-b"})["A"] == {"run_id": "run-b", "run_date": datetime(2023, 12, 1), "metric_name": "rmse"}
+        assert got["A"] == {"run_id": "run-a", "run_date": datetime(2024, 2, 1)}
+        assert got["B"] == {"run_id": "run-c", "run_date": datetime(2024, 1, 5)}
+        assert runs({"A": "run-b"})["A"] == {"run_id": "run-b", "run_date": datetime(2023, 12, 1)}
     finally:
         spark_session.catalog.dropTempView(view)
 
