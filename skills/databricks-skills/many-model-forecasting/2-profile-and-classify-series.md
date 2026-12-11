@@ -82,7 +82,7 @@ Use `AskUserQuestion` to confirm:
 - `catalog` and `schema`
 - `use_case` name
 - **`{forecast_problem_brief}`** — use the brief from Skill 1 if present; if missing (skipped prep or new session), ask the same minimal questions as Skill 1 Step 0b and store a 3–6 line summary **before** running profiling
-- **`{target_kind}`** — `volume`, `rate`, `price` or `other`, from Skill 1 if present; if missing, propose a value from the brief and ask the user to confirm it, as in Skill 1 Step 0b
+- **`{target_kind}`** — `volume`, `rate`, `price` or `other`, from Skill 1 if present; if missing, infer it from the brief as in Skill 1 Step 0b (`volume` when the brief does not say)
 - `freq` (detected frequency from Skill 1, or ask user)
 - `prediction_length` (forecast horizon — needed for series length classification)
 
@@ -281,25 +281,10 @@ Keep the five values for Step 10, which stores them in `{use_case}_pipeline_conf
 Syntetos-Boylan class of each series (smooth, erratic, intermittent, lumpy), with the thresholds of the calibration's
 classes. All-zero series count in `share_series_mean_le_0`.
 
-The data contradicts `{target_kind} = volume` when `share_negative > 0`, or when `target_in_0_1` is true and
-`target_integer` is false (fractions between 0 and 1, like a rate). Counts that are only 0 or 1 are integers, and do not
-contradict it.
-
-#### ⛔ STOP GATE — Step 7b: Confirm the target kind (only when the data contradicts it)
-
-**Do NOT proceed to Step 8 until the user confirms or changes `{target_kind}`.**
-
-```
-AskUserQuestion:
-  "You described the target as a volume, but the training data
-   {has negative values (share {share_negative:.1%}) | has every value between 0 and 1, with fractions}.
-   That looks like a {price | rate}.
-
-   (a) Keep 'volume'
-   (b) Change it to 'price' / 'rate' / 'other'"
-```
-
-Store the answer as `{target_kind}`.
+When `{target_kind}` is `volume` and the data contradicts it, the data wins, without asking: set `{target_kind}` to
+`price` when `share_negative > 0`, or to `rate` when `target_in_0_1` is true and `target_integer` is false (fractions
+between 0 and 1). Counts that are only 0 or 1 are integers, and stay `volume`. Add one line to the classification
+summary, e.g. "The target has negative values, so it is treated as a price, not a volume."
 
 ### Step 8: Present model recommendations
 

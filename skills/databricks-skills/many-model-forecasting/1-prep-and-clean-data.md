@@ -78,7 +78,8 @@ AskUserQuestion:
       We need a 13-week horizon. No external regressors — just historical sales.'
 
    Things that help me tailor every downstream decision:
-   • What the target variable (y) represents
+   • What the target variable (y) represents, and whether it is a volume
+     (sales, counts), a rate (occupancy, a percentage), a price, or other
    • How the forecast will be used (operations, finance, capacity, etc.)
    • Rough horizon you care about
    • Whether your series are smooth, seasonal, intermittent/sparse, or unknown
@@ -90,8 +91,8 @@ AskUserQuestion:
 
 Store a normalized **3–6 line** summary as `{forecast_problem_brief}`. Carry it in the conversation through all downstream skills (reconfirm in Skill 2 if context is missing).
 
-Then record the kind of target as `{target_kind}`. Propose a value from the brief, and ask the user to confirm it in the
-same gate:
+Also infer the kind of target from the reply as `{target_kind}`, without asking a separate question. Use `volume` when
+the brief does not say:
 
 | `{target_kind}` | The target is | Examples |
 |---|---|---|
@@ -100,18 +101,9 @@ same gate:
 | `price` | a price or a cost per unit, which can be negative | electricity prices, unit costs |
 | `other` | anything else | temperatures, balances, indexes |
 
-```
-AskUserQuestion:
-  "From your brief, the target ({y_col} if known) looks like a {proposed_target_kind}.
-   Is that right?
-   (a) volume — sales, orders, counts, demand, consumption
-   (b) rate — occupancy, a percentage, a conversion rate
-   (c) price — a price or a cost per unit
-   (d) other"
-```
-
 Carry `{target_kind}` in the conversation with the brief. Skill 2 checks it against the data and stores it in
-`{use_case}_pipeline_config`. Skill 4 uses it to choose how the calibrated prediction intervals pool series (Step 3f).
+`{use_case}_pipeline_config`. Skill 4 uses it to recommend how the calibrated prediction intervals pool series (gate
+`4.1d-pool`).
 
 ### ⛔ STOP GATE — Step 0c: Confirm project folder
 
