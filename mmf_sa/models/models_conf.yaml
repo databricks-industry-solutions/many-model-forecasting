@@ -354,6 +354,7 @@ models:
     model_type: global
     num_samples: 50         # Optuna trials
     num_windows: 1          # rolling-origin windows during HPO
+    loss:                   # HPO loss: mae | mse | rmse | mape | smape; empty = the run metric
     num_threads: -1
     reuse_cv_splits: true
     season_length: 7        # only honored when feature_space is empty

@@ -39,11 +39,13 @@ from mlforecast.lag_transforms import (
     RollingStd,
 )
 from mlforecast.target_transforms import Differences, LocalStandardScaler
+from utilsforecast import losses as ufl
 
 from mmf_sa.exceptions import (
     ConfigurationError,
     MissingFeatureError,
     ModelPredictionError,
+    UnsupportedMetricError,
 )
 from mmf_sa.models.abstract_model import MODEL_PIP_REQUIREMENTS, ForecastingRegressor
 
@@ -199,6 +201,41 @@ _FREQ_MAP = {"M": "ME", "H": "h"}
 
 def _mlforecast_freq(freq: str) -> str:
     return _FREQ_MAP.get(freq, freq)
+
+
+# Losses ``MLForecastAutoLGBM`` can tune on, by the names of MMF's ``metric``
+# parameter, so tuning can rank trials the way the backtest ranks models.
+_TUNING_LOSSES = {
+    "mae": ufl.mae,
+    "mse": ufl.mse,
+    "rmse": ufl.rmse,
+    "mape": ufl.mape,
+    "smape": ufl.smape,
+}
+
+
+def _resolve_tuning_loss(name: str, setting: str) -> Callable[..., float]:
+    """Return an ``AutoMLForecast.fit(loss=...)`` callable for a loss name.
+
+    ``setting`` is the config key the name came from (``loss`` or ``metric``),
+    so an unsupported name is reported under the key the user set.
+
+    The callable scores one cross-validation window: the metric per series,
+    averaged over the series, like mlforecast's default SMAPE loss and MMF's
+    per-series backtest metrics.
+    """
+    key = str(name).strip().lower()
+    if key not in _TUNING_LOSSES:
+        raise UnsupportedMetricError(
+            f"{setting} '{name}' not supported for MLForecastAutoLGBM tuning! "
+            f"Supported: {sorted(_TUNING_LOSSES)}."
+        )
+    metric_fn = _TUNING_LOSSES[key]
+
+    def loss(df, train_df):  # noqa: ARG001 - signature AutoMLForecast calls
+        return metric_fn(df, models=["model"])["model"].mean()
+
+    return loss
 
 
 # -- Base adapter -------------------------------------------------------------
@@ -609,10 +646,17 @@ class MLForecastAutoLGBM(MLForecastBase):
     ``fit_space`` under the model entry. Each ``*_space`` value is a list of
     candidate choices (or a 2-element ``[low, high]`` range for continuous
     hyperparameters under ``model_hp_space``).
+
+    ``loss`` is the metric Optuna minimises over the ``num_windows``
+    cross-validation windows. It defaults to the run's ``metric``.
     """
 
     def __init__(self, params):
         super().__init__(params)
+
+        setting = "loss" if self.params.get("loss") else "metric"
+        self.tuning_loss = str(self.params.get(setting) or "smape").strip().lower()
+        self._tuning_loss_fn = _resolve_tuning_loss(self.tuning_loss, setting)
 
         # Suppress Optuna's per-trial INFO chatter; keep WARN+.
         try:
@@ -769,6 +813,7 @@ class MLForecastAutoLGBM(MLForecastBase):
             n_windows=int(self.params.get("num_windows", 3)),
             h=int(self.params["prediction_length"]),
             num_samples=int(self.params.get("num_samples", 20)),
+            loss=self._tuning_loss_fn,
         )
 
 

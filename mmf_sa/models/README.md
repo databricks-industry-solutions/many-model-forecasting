@@ -199,6 +199,7 @@ Auto NeuralForecast values written as YAML lists are candidate values for HPO.
 - `num_threads`: Number of CPU threads used by MLForecast and LightGBM.
 - `num_samples`: Number of Optuna trials used by `MLForecastAutoLGBM`.
 - `num_windows`: Number of rolling-origin cross-validation windows used during `MLForecastAutoLGBM` tuning.
+- `loss`: Metric that `MLForecastAutoLGBM` tuning minimises over those windows: `mae`, `mse`, `rmse`, `mape` or `smape`. Empty (the default) uses the run's `metric`.
 - `season_length`: Seasonal period used by AutoMLForecast when no explicit `feature_space` is provided.
 - `model_params`: Fixed keyword arguments passed to `lightgbm.LGBMRegressor`.
 - `learning_rate`: LightGBM shrinkage rate; lower values learn more slowly and often need more trees.
