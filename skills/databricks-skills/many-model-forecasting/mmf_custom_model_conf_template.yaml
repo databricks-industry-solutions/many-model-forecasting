@@ -1,0 +1,20 @@
+# MMF Skill 7 template: save as {package}/models_conf.yaml.
+# Entries merged into MMF's model registry: run_forecast(conf={"models": load_models_conf()}, active_models=[...]).
+# MMF imports `module` and instantiates `model_class(params)`; run-level keys (group_id, date_col, target, freq,
+# prediction_length, ...) are promoted into params automatically.
+
+MyGlobalModel:
+  module: my_mmf_model.pipeline        # CUSTOMIZE: {package}.pipeline
+  model_class: MyGlobalModel
+  framework: Custom
+  model_type: global
+  # CUSTOMIZE: the example values below match the synthetic data of the tests template.
+  # Model-private, horizon-indexed inputs: columns "<name>__LAG<k>" for k = 1..prediction_length.
+  # Do NOT also declare them as run-level dynamic_future_* regressors, or every MMF model will use them.
+  private_inputs: [ext_fcst]
+  private_col_template: "{name}__LAG{lag}"
+  static_num: [size]
+  static_cat: [segment]
+  rolling_window: 12
+  min_train_rows: 20
+  estimator_params: {max_iter: 200, learning_rate: 0.05}

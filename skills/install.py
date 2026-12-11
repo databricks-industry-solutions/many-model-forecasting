@@ -32,12 +32,21 @@ SKILL_FILE_DESCRIPTIONS = {
     "mmf_gpu_run_notebook_template.ipynb": "GPU single-model runner (static, uses widgets)",
     "mmf_gpu_orchestrator_notebook_template.ipynb": "GPU orchestrator (loops models via dbutils.notebook.run)",
     "mmf_gpu_serverless_notebook_template.ipynb": "serverless GPU runner (one notebook per GPU class, loops models)",
-    "mmf_calibration_notebook_template.ipynb": "prediction-interval calibration on CPU, after the forecast jobs (calibrate_intervals)",
-    "serverless_gpu_ai_v6_environment.yml": "AI v6 environment spec for serverless GPU jobs (fallback base environment)",
+    "mmf_calibration_notebook_template.ipynb": (
+        "prediction-interval calibration on CPU, after the forecast jobs (calibrate_intervals)"
+    ),
+    "serverless_gpu_ai_v6_environment.yml": (
+        "AI v6 environment spec for serverless GPU jobs (fallback base environment)"
+    ),
     "mmf_profiling_notebook_template.ipynb": "profiling notebook template",
     "mmf_prep_notebook_template.ipynb": "data prep reproducibility notebook (generated after Skill 1)",
     "mmf_post_process_notebook_template.ipynb": "post-processing reproducibility notebook (generated after Skill 5)",
     "mmf_reconciliation_notebook_template.ipynb": "hierarchical reconciliation notebook (Skill 6)",
+    "7-plug-custom-model.md": "plug in a custom model without forking mmf_sa (optional)",
+    "mmf_custom_model_notebook_template.ipynb": "custom model run notebook (Skill 7)",
+    "mmf_custom_model_pipeline_template.py": "custom model adapter template (Skill 7)",
+    "mmf_custom_model_conf_template.yaml": "custom model registry entry template (Skill 7)",
+    "mmf_custom_model_tests_template.py": "custom model contract tests template (Skill 7)",
 }
 SKILL_FILES = list(SKILL_FILE_DESCRIPTIONS)
 MARKER = "<!-- mmf-dev-kit:skills -->"
