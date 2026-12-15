@@ -47,6 +47,7 @@ from mmf_sa.exceptions import (
     ModelPredictionError,
     UnsupportedMetricError,
 )
+from mmf_sa import frequency as _frequency
 from mmf_sa.models.abstract_model import MODEL_PIP_REQUIREMENTS, ForecastingRegressor
 
 _logger = logging.getLogger(__name__)
@@ -67,7 +68,7 @@ _EWM_PATTERN = re.compile(r"^ewm_alpha_(?P<alpha>0?\.\d+)$")
 
 _VALID_DATE_FEATURES = {
     "year", "quarter", "month", "day",
-    "dayofweek", "dayofyear", "week", "hour",
+    "dayofweek", "dayofyear", "week", "hour", "minute",
 }
 
 
@@ -194,13 +195,10 @@ def _to_python_list(maybe_listing) -> List[Any]:
 
 
 # Map MMF's freq codes to pandas-2.x-compatible offset aliases used by
-# MLForecast / utilsforecast. MMF passes through legacy single-letter codes
-# (``"M"``, ``"H"``) but pandas 2.x deprecated some of them.
-_FREQ_MAP = {"M": "ME", "H": "h"}
-
-
+# MLForecast / utilsforecast ("M" -> "ME", "H" -> "h", "15min" -> "15min"): see mmf_sa.frequency.
 def _mlforecast_freq(freq: str) -> str:
-    return _FREQ_MAP.get(freq, freq)
+    frequency = _frequency.try_parse(freq)
+    return frequency.alias if frequency is not None else freq
 
 
 def _mape(df: pd.DataFrame, models: List[str]) -> pd.DataFrame:

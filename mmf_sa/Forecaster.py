@@ -31,6 +31,7 @@ from pyspark.sql.functions import lit, col, posexplode, to_date, countDistinct
 from mmf_sa.models.abstract_model import ForecastingRegressor, collect_sorted, warn_once
 from mmf_sa.models import ModelRegistry
 from mmf_sa.data_quality_checks import DataQualityChecks
+from mmf_sa import frequency as _frequency
 from mmf_sa.intervals.config import interval_levels, requested_quantiles, resolve_prediction_intervals_conf
 from mmf_sa.intervals.quantiles import quantile_columns, quantile_maps
 from mmf_sa.intervals.scoring import QUANTILE_MAP_TYPE, QUANTILES_FIELD, add_interval_columns
@@ -46,6 +47,12 @@ from mmf_sa.exceptions import (
     UnsupportedFrequencyError
 )
 _logger = logging.getLogger(__name__)
+
+
+def _backtest_offset(freq: str, backtest_length: int):
+    """The calendar span of the backtest period (mmf_sa.frequency.Frequency.span), or None for an unknown freq."""
+    frequency = _frequency.try_parse(freq)
+    return frequency.span(backtest_length) if frequency is not None else None
 os.environ['NIXTLA_ID_AS_COL'] = '1'
 mlflow.set_registry_uri("databricks-uc")
 
@@ -111,16 +118,7 @@ class Forecaster:
             raise ExperimentError(
                 "Set 'experiment_path' parameter in the configuration file!"
             )
-        if self.conf["freq"] == "H":
-            self.backtest_offset = pd.DateOffset(hours=self.conf["backtest_length"])
-        elif self.conf["freq"] == "D":
-            self.backtest_offset = pd.DateOffset(days=self.conf["backtest_length"])
-        elif self.conf["freq"] == "W":
-            self.backtest_offset = pd.DateOffset(weeks=self.conf["backtest_length"])
-        elif self.conf["freq"] == "M":
-            self.backtest_offset = pd.DateOffset(months=self.conf["backtest_length"])
-        else:
-            self.backtest_offset =  None
+        self.backtest_offset = _backtest_offset(self.conf["freq"], self.conf["backtest_length"])
         self.run_date = datetime.now()
 
     def set_mlflow_experiment(self):
@@ -414,16 +412,7 @@ class Forecaster:
         """
         pdf[model.params["date_col"]] = pd.to_datetime(pdf[model.params["date_col"]])
         pdf.sort_values(by=model.params["date_col"], inplace=True)
-        if model.params["freq"] == "H":
-            backtest_offset = pd.DateOffset(hours=model.params["backtest_length"])
-        elif model.params["freq"] == "D":
-            backtest_offset = pd.DateOffset(days=model.params["backtest_length"])
-        elif model.params["freq"] == "W":
-            backtest_offset = pd.DateOffset(weeks=model.params["backtest_length"])
-        elif model.params["freq"] == "M":
-            backtest_offset = pd.DateOffset(months=model.params["backtest_length"])
-        else:
-            backtest_offset = None
+        backtest_offset = _backtest_offset(model.params["freq"], model.params["backtest_length"])
         split_date = pdf[model.params["date_col"]].max() - backtest_offset
         group_id = pdf[model.params["group_id"]].iloc[0]
         empty_result = pd.DataFrame(

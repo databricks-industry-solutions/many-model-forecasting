@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 from omegaconf.basecontainer import BaseContainer
 from pyspark.sql import SparkSession, DataFrame
 from mmf_sa.Forecaster import Forecaster
+from mmf_sa import frequency as _frequency
 from mmf_sa.reconciliation import run_reconciliation_multilevel
 from mmf_sa.intervals.calibrator import calibrate_intervals
 
@@ -74,7 +75,7 @@ def run_forecast(
         group_id (str): A string specifying the column name that groups the training data into individual time series.
         date_col (str): A string specifying the column name that stores the date variable.
         target (str): A string specifying the column name of the target variable.
-        freq (str): A string specifying the frequency. "H" for hourly, "D" for daily, "W" for weekly and "M" for monthly are supported.
+        freq (str): A string specifying the frequency. "H" for hourly, "D" for daily, "W" for weekly and "M" for monthly are supported, and the sub-hourly "<n>min" where n divides 60, e.g. "1min", "5min", "15min" (aliases such as "15T" or "15MIN" are normalised to "15min"). prediction_length, backtest_length and stride are in steps of this frequency.
         prediction_length (int): An integer specifying the prediction length: i.e. forecasting horizon.
         backtest_length (int): An integer specifying the number of time points to be used for backtesting.
         stride (int): An integer specifying the stride length.
@@ -117,29 +118,14 @@ def run_forecast(
     else:
         _conf = OmegaConf.create()
 
-    supported_freq = {"H", "D", "W", "M"}
-    if freq not in supported_freq:
-        raise UnsupportedFrequencyError(
-            f"Unsupported frequency '{freq}'. "
-            f"Supported frequencies: {', '.join(sorted(supported_freq))}"
-        )
-
-    if freq == "H":
-        base_conf = OmegaConf.create(
-            pkg_resources.read_text(sys.modules[__name__], "forecasting_conf_hourly.yaml")
-        )
-    elif freq == "D":
-        base_conf = OmegaConf.create(
-            pkg_resources.read_text(sys.modules[__name__], "forecasting_conf_daily.yaml")
-        )
-    elif freq == "W":
-        base_conf = OmegaConf.create(
-            pkg_resources.read_text(sys.modules[__name__], "forecasting_conf_weekly.yaml")
-        )
-    elif freq == "M":
-        base_conf = OmegaConf.create(
-            pkg_resources.read_text(sys.modules[__name__], "forecasting_conf_monthly.yaml")
-        )
+    frequency = _frequency.parse(freq)  # raises UnsupportedFrequencyError
+    freq = frequency.code
+    base_conf = OmegaConf.create(pkg_resources.read_text(sys.modules[__name__], frequency.conf_file))
+    if frequency.is_subhourly:
+        # The sub-hourly conf interpolates the seasons, lags and window sizes of the run's frequency.
+        base_conf["_freq"] = frequency.conf_values()
+        base_conf = OmegaConf.create(OmegaConf.to_container(base_conf, resolve=True))
+        del base_conf["_freq"]
 
     _conf = OmegaConf.merge(base_conf, _conf)
 
