@@ -118,7 +118,7 @@ All model defaults live in `mmf_sa/models/models_conf.yaml`. Run-level values fr
 - `date_col`: Timestamp column used as the time index.
 - `target`: Numeric column being forecast.
 - `metric`: Evaluation metric, such as `smape`, `mape`, `mae`, `mse`, or `rmse`.
-- `freq`: Time frequency, such as hourly, daily, weekly, or monthly.
+- `freq`: Time frequency: `H`, `D`, `W`, `M`, or a sub-hourly `<n>min` such as `15min` (see `mmf_sa/frequency.py`).
 - `temp_path`: Temporary storage path used by distributed or partitioned model code.
 - `accelerator`: Compute type requested by supported models, typically `cpu` or `gpu`.
 - `num_nodes`: Number of cluster nodes used by supported distributed paths.
@@ -135,7 +135,7 @@ All model defaults live in `mmf_sa/models/models_conf.yaml`. Run-level values fr
 StatsForecast local models use the nested `model_spec` block.
 
 - `window_size`: Number of recent observations used by window-average baseline models.
-- `season_length`: Number of periods in one seasonal cycle, such as `7` for weekly seasonality in daily data or `12` for yearly seasonality in monthly data.
+- `season_length`: Number of periods in one seasonal cycle, such as `7` for weekly seasonality in daily data, `12` for yearly seasonality in monthly data, or `96` for daily seasonality in 15-minute data.
 - `approximation`: Enables faster approximate search in `StatsForecastAutoArima`.
 - `model`: Model structure code used by automatic ETS or CES variants.
 - `decomposition_type`: Seasonal decomposition mode, typically `additive` or `multiplicative`.

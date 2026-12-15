@@ -46,6 +46,14 @@ calibration job, and an orchestrating job that runs the forecast jobs in paralle
      WHERE ds <> DATE_TRUNC('week', ds) + INTERVAL 6 DAY
      ```
 
+   - For `{freq}` sub-hourly (`{n}min`, e.g. `15min`):
+
+     ```sql
+     SELECT COUNT(*) AS misaligned
+     FROM {catalog}.{schema}.{use_case}_train_data
+     WHERE ds <> TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS(ds) / ({n} * 60)) * ({n} * 60))
+     ```
+
    - For `{freq} ∈ {D, H}`: skip this check.
 
    If `misaligned > 0`, **stop**, tell the user the training table is misaligned for the declared frequency, and offer to re-run Skill 1 Step 6 to rebuild it. **Do NOT attempt the forecast** — `run_forecast` indexes by `ds` and a misaligned monthly column produces silently wrong results.
@@ -63,7 +71,7 @@ Gather these from the user (with sensible defaults):
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `use_case` | From Skill 1 | Use case name — prefixes all output tables |
-| `freq` | Auto-detected from data | Time series frequency (`D`, `W`, `M`, `H`) |
+| `freq` | Auto-detected from data | Time series frequency (`D`, `W`, `M`, `H`, or sub-hourly `1min` … `30min`, e.g. `15min`) |
 | `prediction_length` | Ask user | Forecast horizon in time steps |
 | `backtest_length` | Derived from backtest strategy | Total historical points reserved for backtesting |
 | `stride` | Derived from backtest strategy | Step size between backtest windows |
@@ -90,6 +98,8 @@ Use these exact names in the `active_models` parameter:
 **Foundation models (GPU single-node):** `ChronosBoltTiny`, `ChronosBoltMini`, `ChronosBoltSmall`, `ChronosBoltBase`, `Chronos2`, `Chronos2Small`, `Chronos2Synth`, `TimesFM_2_5_200m`
 
 **Foundationforecast models (GPU single-node, one GPU):** `FFChronos2`, `FFChronos2Small`, `FFTimesFM_2_5_200m`, `FFTimesFM_3_0`, `FFTiRex2`, `FFToto`, `FFToto2_22m`, `FFToto2_313m`, `FFToto2_1B`, `FFFlowState`, `FFPatchTSTFM_R2`, `FFPatchTSTFM_R1`, `FFTafsutBase`, `FFT0Beta`, `FFT0Gamma`, `FFTimestral_5M`, `FFTimestral_28M`, `FFTimestral_123M`, `FFTimestral_209M`. These are pretrained models run through the [foundationforecast](https://github.com/TimeCopilot/foundationforecast) package. They need a different torch build from the foundation models, so they always run in their own job. Ten of them use known-future covariates (see the [Feature type decision guide](#feature-type-decision-guide)).
+
+**Sub-hourly frequencies: `StatsForecastAutoArima` is not in the default `active_models`.** It raises a `ConfigurationError` when its `season_length` is above 24. A seasonal ARIMA with a daily season of 96 steps takes about 160 s per series of 14 days of 15min data, and more than 240 s at 288 or 60 steps. To use it anyway, set `model_spec.season_length` to 24 or less (e.g. `4` = one hour at 15min) in `conf`. Otherwise recommend `StatsForecastAutoETS`, `StatsForecastAutoTheta`, `StatsForecastAutoMfles`, `StatsForecastAutoTbats`, the baselines, `MLForecastLGBM` / `MLForecastAutoLGBM`, the NeuralForecast models and the foundation models.
 
 ## Steps
 
@@ -164,7 +174,7 @@ Before generating notebooks, validate:
 |-----------|------|-------|
 | `backtest_length >= prediction_length` | Mandatory | "Backtest length must be >= prediction length" |
 | `stride <= backtest_length` | Mandatory | "Stride must be <= backtest length" |
-| `freq` ∈ {H, D, W, M} | Mandatory | "Unsupported frequency" |
+| `freq` ∈ {H, D, W, M, `{n}min` with n ∈ {1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30}} | Mandatory | "Unsupported frequency" (`60min` is rejected: use `H`) |
 | `active_models` all in model names list above | Mandatory | "Unknown model: {name}" |
 | Model types consistent with cluster config | Warning | "GPU models selected but only CPU cluster configured" |
 | `FF*` models selected → a foundationforecast compute (classic `{use_case}_ff_gpu_cluster` or serverless GPU) is configured | Mandatory | "Foundationforecast models need their own GPU compute; they cannot share the foundation models' environment" |
@@ -244,6 +254,8 @@ Derive `backtest_length` and `stride` from the user's choice. For option (e), as
 - `stride <= backtest_length`
 
 Report the resulting number of backtest windows: `(backtest_length - prediction_length) / stride + 1`.
+
+**Sub-hourly frequencies: lengths are in steps, not days.** `prediction_length`, `backtest_length` and `stride` count steps of the frequency. Convert the user's horizon first (15min: 96 steps = 1 day; 5min: 288 = 1 day; 1min: 60 = 1 hour, 1440 = 1 day). Example, 15min day-ahead: `prediction_length = 96`, option (b) gives `backtest_length = 288` (3 days) and `stride = 96`. Use `stride = 24` (6 hours) for denser windows. Foundation models truncate a longer history to their own context, so the extra history of a long backtest mostly goes unused by them: Chronos-Bolt uses 2,048 steps (~21 days at 15min, ~34 hours at 1min), Chronos-2 truncates to its context too, and TimesFM 2.5 uses 512 steps by default (~5.3 days at 15min).
 
 ### Step 1c: Validate and pre-create the MLflow experiment (MANDATORY — fail-fast)
 
@@ -687,10 +699,21 @@ Use the template from:
    - `freq="D"` → `forecasting_conf_daily.yaml` (`season_length: 7`, `window_size: 7`)
    - `freq="W"` → `forecasting_conf_weekly.yaml`
    - `freq="M"` → `forecasting_conf_monthly.yaml` (`season_length: 12`, `window_size: 12`)
+   - `freq="15min"` (or `"1min"`, `"5min"` and the other sub-hourly codes) → `forecasting_conf_subhourly.yaml`, with its values set from the frequency (see the table below)
 2. **User `conf` kwarg** (optional) — a dict, YAML file path, or OmegaConf object merged on top of the base
 3. **Explicit keyword arguments** — `active_models`, `prediction_length`, `metric`, etc. override everything
 
 The base configs set `season_length` and `window_size` for models like `StatsForecastAutoArima`, `StatsForecastAutoETS`, `StatsForecastAutoTheta`, etc. The templates pass `freq` as a keyword argument, so the right config is loaded automatically — **do NOT pass `conf` in the generated notebooks**.
+
+**Sub-hourly default seasonalities** (applied from the frequency; the secondary season is used by the models that accept several):
+
+| `freq` | steps/hour | steps/day | `season_length` | secondary season |
+|---|---|---|---|---|
+| `15min` | 4 | 96 | 96 (daily) | 672 (weekly) |
+| `5min` | 12 | 288 | 288 (daily) | 2016 (weekly) |
+| `1min` | 60 | 1440 | 60 (hourly) | 1440 (daily) |
+
+The season is a day when a day has at most 288 steps, and an hour otherwise (`10min` → 144, `30min` → 48). MLForecast uses lags `[1, short window, season, steps/day]` with the `minute`, `hour` and `dayofweek` date features. NeuralForecast uses `input_size = 2 × season_length`.
 
 The source YAML files live in the `mmf_sa` package directory (e.g., [`mmf_sa/forecasting_conf_daily.yaml`](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/mmf_sa/forecasting_conf_daily.yaml)) and are bundled when `mmf_sa` is installed.
 

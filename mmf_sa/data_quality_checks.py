@@ -13,13 +13,14 @@ from mmf_sa.exceptions import (
     EmptyDatasetError,
     InvalidConfigurationError
 )
+from mmf_sa import frequency as _frequency
 
 # Configure logging
 _logger = logging.getLogger(__name__)
 
 # Constants
 class SupportedFrequencies(Enum):
-    """Supported time series frequencies."""
+    """The hourly and coarser frequencies. mmf_sa.frequency also supports the sub-hourly "<n>min" codes."""
     HOURLY = "H"
     DAILY = "D"
     WEEKLY = "W"
@@ -111,26 +112,17 @@ class DateOffsetUtility:
         Calculate backtest offset based on frequency and length.
         
         Args:
-            freq: Frequency string ("H", "D", "W", "M")
+            freq: Frequency string ("H", "D", "W", "M", or a sub-hourly "<n>min" such as "15min")
             backtest_length: Length in frequency units
             
         Returns:
             DateOffset object or None if frequency not supported
         """
-        try:
-            freq_enum = SupportedFrequencies(freq)
-        except ValueError:
+        frequency = _frequency.try_parse(freq)
+        if frequency is None:
             _logger.warning(f"Unsupported frequency: {freq}")
             return None
-        
-        offset_map = {
-            SupportedFrequencies.HOURLY: lambda length: pd.DateOffset(hours=length),
-            SupportedFrequencies.DAILY: lambda length: pd.DateOffset(days=length),
-            SupportedFrequencies.WEEKLY: lambda length: pd.DateOffset(weeks=length),
-            SupportedFrequencies.MONTHLY: lambda length: pd.DateOffset(months=length)
-        }
-        
-        return offset_map[freq_enum](backtest_length)
+        return frequency.span(backtest_length)
 
 class ExternalRegressorValidator:
     """Validator for external regressors."""
@@ -236,9 +228,8 @@ class DataQualityChecks:
             raise InvalidConfigurationError(f"Missing required parameters: {missing_params}")
         
         # Validate frequency
-        try:
-            SupportedFrequencies(self.conf["freq"])
-        except ValueError:
+        self.frequency = _frequency.try_parse(self.conf["freq"])
+        if self.frequency is None:
             raise InvalidConfigurationError(f"Unsupported frequency: {self.conf['freq']}")
         
         #_logger.info("Configuration validation passed")
@@ -263,6 +254,24 @@ class DataQualityChecks:
             raise ParameterValidationError(error_msg)
         
         #_logger.info("Backtest length validation passed")
+
+    def _warn_misaligned_timestamps(self):
+        """
+        Warn when sub-hourly timestamps are not on the frequency's n-minute grid (ts != ts.floor(alias)).
+        The detailed checks (data_quality_check) floor them onto the grid, as they normalise daily timestamps.
+        """
+        if not self.frequency.is_subhourly:
+            return
+        aligned = self.frequency.is_aligned(self.df[self.conf["date_col"]])
+        misaligned = int((~aligned).sum())
+        if misaligned:
+            example = self.df.loc[~aligned, self.conf["date_col"]].iloc[0]
+            message = (f"{misaligned} of {len(self.df)} timestamps are not on the {self.frequency.code} grid "
+                       f"(e.g. {example}).")
+            if self.conf.get("data_quality_check", False):
+                _logger.warning(message + " They are floored onto the grid.")
+            else:
+                _logger.warning(message + " Align them, or set data_quality_check=True to floor them onto the grid.")
 
     def _validate_external_regressors(self):
         """
@@ -317,30 +326,35 @@ class DataQualityChecks:
         Returns:
             ValidationResult with check outcome and processed data
         """
-        # For non-hourly frequencies, strip time components so timestamps
+        # For daily and coarser frequencies, strip time components so timestamps
         # (e.g. month-end) align at 00:00:00. Without this, Spark's UTC-internal
         # storage creates a DST-dependent hour offset (e.g. 05:00 EST vs 04:00 EDT)
-        # that causes reindex mismatches. Skip this for hourly data, since
-        # normalizing would collapse all 24 hourly timestamps of a day onto the
-        # same midnight value and produce duplicate index labels.
-        if self.conf["freq"] != SupportedFrequencies.HOURLY.value:
+        # that causes reindex mismatches. Skip this for hourly and sub-hourly data, since
+        # normalizing would collapse all the timestamps of a day onto the
+        # same midnight value and produce duplicate index labels. Sub-hourly
+        # timestamps are floored onto their n-minute grid instead.
+        if not self.frequency.keeps_time:
             df[self.conf["date_col"]] = df[self.conf["date_col"]].dt.normalize()
+        elif self.frequency.is_subhourly:
+            df[self.conf["date_col"]] = df[self.conf["date_col"]].dt.floor(self.frequency.alias)
+            if df[self.conf["date_col"]].duplicated().any():
+                reason = f"several timestamps in one {self.frequency.code} step"
+                _logger.debug(f"Group {group_id}: {reason}")
+                return ValidationResult.failure(reason)
 
         # Use group's own max date for detecting missing entries within the group
         if max_date is None:
             max_date = df[self.conf["date_col"]].max()
-        elif self.conf["freq"] != SupportedFrequencies.HOURLY.value:
+        elif not self.frequency.keeps_time:
             max_date = pd.Timestamp(max_date).normalize()
+        elif self.frequency.is_subhourly:
+            max_date = pd.Timestamp(max_date).floor(self.frequency.alias)
         else:
             max_date = pd.Timestamp(max_date)
     
         # Create complete date range and resample
         df_indexed = df.set_index(self.conf["date_col"])
-        freq = self.conf["freq"]
-        if freq == "H":
-            freq = "h"
-        elif freq == "M":
-            freq = "ME"
+        freq = self.frequency.alias
         date_idx = pd.date_range(
             start=df[self.conf["date_col"]].min(),
             end=max_date,
@@ -478,6 +492,7 @@ class DataQualityChecks:
             _logger.info("Running mandatory configuration checks...")
         self._validate_external_regressors()
         self._validate_backtest_length()
+        self._warn_misaligned_timestamps()
         
         # Initialize removed groups list
         removed = []

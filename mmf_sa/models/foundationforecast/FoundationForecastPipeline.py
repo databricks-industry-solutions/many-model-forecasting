@@ -9,6 +9,7 @@ import mlflow
 from mlflow.models.signature import ModelSignature, infer_signature
 from mlflow.types import ColSpec, Schema
 
+from mmf_sa import frequency as _frequency
 from mmf_sa.intervals.quantiles import QUANTILE_COLUMN_PREFIX, quantile_key
 from mmf_sa.models.abstract_model import ForecastingRegressor, MODEL_PIP_REQUIREMENTS, warn_once as _warn_once
 from mmf_sa.models.foundationforecast._runtime import ensure_runtime
@@ -20,8 +21,10 @@ from mmf_sa.exceptions import (
 
 _logger = logging.getLogger(__name__)
 
-# MMF frequency codes -> pandas aliases accepted by foundationforecast.
-FF_FREQ = {"H": "h", "D": "D", "W": "W", "M": "ME"}
+
+def _ff_freq(freq: str) -> str:
+    """The pandas alias foundationforecast takes for an MMF frequency code ("H" -> "h", "M" -> "ME", "15min")."""
+    return _frequency.parse(freq).alias
 
 NON_COMMERCIAL_LICENSES = frozenset({
     "cc-by-nc-4.0",
@@ -66,12 +69,7 @@ def ff_quantile_column(q: float) -> str:
 
 
 def _step_offset(freq: str):
-    return {
-        "H": pd.DateOffset(hours=1),
-        "D": pd.DateOffset(days=1),
-        "W": pd.DateOffset(weeks=1),
-        "M": pd.offsets.MonthEnd(1),
-    }[freq]
+    return _frequency.parse(freq).offset(1)
 
 
 def _resolve_dtype(value):
@@ -199,7 +197,7 @@ def forecast_series(
     foundationforecast's future dates to Sundays.
     """
     kwargs = {}
-    ff_freq = FF_FREQ[freq]
+    ff_freq = _ff_freq(freq)
     if X_df is not None:
         kwargs = {"X_df": X_df, "futr_exog_list": [c for c in X_df.columns if c not in ("unique_id", "ds")]}
         # Chronos-2 rejects horizon timestamps that differ from the ones it derives from freq.
@@ -485,7 +483,7 @@ class FoundationForecastForecaster(ForecastingRegressor):
             input_schema = infer_signature(input_example).inputs
         else:
             input_schema = output_schema
-            dates = pd.date_range(end="2024-12-31", periods=52, freq=FF_FREQ[self.freq])
+            dates = pd.date_range(end="2024-12-31", periods=52, freq=_ff_freq(self.freq))
             input_example = pd.DataFrame({
                 "unique_id": "series_0",
                 "ds": dates,
@@ -519,7 +517,7 @@ class FoundationForecastForecaster(ForecastingRegressor):
             example["unique_id"] = example["unique_id"].astype(str)
             example["ds"] = pd.to_datetime(example["ds"])
         else:
-            dates = pd.date_range(end="2024-12-31", periods=52 + h, freq=FF_FREQ[self.freq])
+            dates = pd.date_range(end="2024-12-31", periods=52 + h, freq=_ff_freq(self.freq))
             example = pd.DataFrame({"unique_id": "series_0", "ds": dates, "y": np.random.rand(len(dates))})
             for col in covariates:
                 example[col] = 0.0
