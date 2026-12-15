@@ -1,0 +1,192 @@
+# Base configuration of the sub-hourly frequencies (1min, 5min, 15min, ... any n-minute step where n divides 60).
+# run_forecast fills the `_freq` block from mmf_sa/frequency.py (Frequency.conf_values) and resolves the
+# interpolations below, so the seasons, lags and window sizes are in steps of the run's frequency:
+#   15min: season_length 96 (a day),  secondary season 672 (a week)
+#   5min:  season_length 288 (a day), secondary season 2016 (a week)
+#   1min:  season_length 60 (an hour), secondary season 1440 (a day): a daily season of 1,440 steps is impractical
+#          for the seasonal statistical models.
+# Override any value per model through run_forecast(conf={"models": {...}}).
+# Timestamps must fall on the n-minute grid and should be timezone-naive UTC (see the README).
+
+freq: ${_freq.freq}
+
+metric: smape
+
+resample: false
+
+train_predict_ratio: 1
+
+accelerator: cpu
+
+static_features:
+
+dynamic_future_numerical:
+
+dynamic_future_categorical:
+
+dynamic_historical_numerical:
+
+dynamic_historical_categorical:
+
+# Prediction intervals (see the "Prediction Intervals" section of the README). Disabled by default.
+# Override with run_forecast(prediction_intervals={...}). The bands are the models' native, uncalibrated ones;
+# models without native intervals get NULL interval columns.
+prediction_intervals:
+  enabled: false
+  levels: [80, 95]            # central interval levels; or set `quantiles` instead
+  quantiles:                  # e.g. [0.1, 0.5, 0.9]; replaces `levels` when set
+  output_format: quantile_map # quantile_map | lo_hi | both
+
+# StatsForecastAutoArima is not in the default list: a seasonal ARIMA with a season of 60 steps or more takes
+# minutes per series (see the README). Add it to active_models explicitly to run it anyway.
+active_models:
+  - StatsForecastBaselineWindowAverage
+  - StatsForecastBaselineSeasonalWindowAverage
+  - StatsForecastBaselineNaive
+  - StatsForecastBaselineSeasonalNaive
+  - StatsForecastAutoETS
+  - StatsForecastAutoCES
+  - StatsForecastAutoTheta
+  - StatsForecastTSB
+  - StatsForecastADIDA
+  - StatsForecastIMAPA
+  - StatsForecastCrostonClassic
+  - StatsForecastCrostonOptimized
+  - StatsForecastCrostonSBA
+  - SKTimeProphet
+  - NeuralForecastRNN
+  - NeuralForecastLSTM
+  - NeuralForecastNBEATSx
+  - NeuralForecastNHITS
+  - NeuralForecastAutoRNN
+  - NeuralForecastAutoLSTM
+  - NeuralForecastAutoNBEATSx
+  - NeuralForecastAutoNHITS
+  - NeuralForecastAutoTiDE
+  - NeuralForecastAutoPatchTST
+  - ChronosBoltTiny
+  - ChronosBoltMini
+  - ChronosBoltSmall
+  - ChronosBoltBase
+  - Chronos2
+  - Chronos2Small
+  - Chronos2Synth
+  - TimesFM_2_5_200m
+  - MLForecastLGBM
+  - MLForecastAutoLGBM
+
+#Here we can override hyperparameters for built-in models
+models:
+
+  StatsForecastBaselineWindowAverage:
+    model_spec:
+      window_size: ${_freq.season_length}
+
+  StatsForecastBaselineSeasonalWindowAverage:
+    model_spec:
+      season_length: ${_freq.season_length}
+      window_size: 3
+
+  StatsForecastBaselineSeasonalNaive:
+    model_spec:
+      season_length: ${_freq.season_length}
+
+  StatsForecastAutoArima:
+    model_spec:
+      season_length: ${_freq.season_length}
+      approximation:
+      level:
+
+  StatsForecastAutoETS:
+    model_spec:
+      season_length: ${_freq.season_length}
+      model: "ZNZ"
+
+  StatsForecastAutoCES:
+    model_spec:
+      season_length: ${_freq.season_length}
+      model: "Z"
+
+  StatsForecastAutoTheta:
+    model_spec:
+      season_length: ${_freq.season_length}
+      decomposition_type: "multiplicative"
+
+  StatsForecastAutoTbats:
+    model_spec:
+      season_length: ${_freq.season_length}
+
+  StatsForecastAutoMfles:
+    model_spec:
+      season_length: [ "${_freq.season_length}", "${_freq.secondary_season_length}" ]
+
+  SKTimeProphet:
+    model_spec:
+      daily_seasonality: true
+      weekly_seasonality: auto
+      yearly_seasonality: false
+
+  # input_size, in steps, replaces input_size_factor * prediction_length for the models that use the factor.
+  NeuralForecastRNN:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastLSTM:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastNBEATSx:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastNHITS:
+    input_size: ${_freq.input_size}
+    n_pool_kernel_size: ${_freq.nhits_n_pool_kernel_size}
+    n_freq_downsample: ${_freq.nhits_n_freq_downsample}
+
+  NeuralForecastAutoRNN:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastAutoLSTM:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastAutoNBEATSx:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastAutoNHITS:
+    input_size: ${_freq.input_size}
+    n_pool_kernel_size: [ [2, 2, 1], [1, 1, 1], "${_freq.nhits_n_pool_kernel_size}" ]
+    n_freq_downsample: [ [1, 1, 1], "${_freq.nhits_n_freq_downsample}" ]
+
+  NeuralForecastAutoTiDE:
+    input_size: ${_freq.input_size}
+
+  NeuralForecastAutoPatchTST:
+    input_size: ${_freq.input_size}
+
+  MLForecastLGBM:
+    features:
+      lags: ${_freq.mlforecast_lags}
+      date_features: ["minute", "hour", "dayofweek"]
+      target_transforms: ["differences_1"]
+      lag_transforms:
+        1: [ "${_freq.mlforecast_rolling_mean}", "${_freq.mlforecast_rolling_mean_season}" ]
+        7: ["none"]
+
+  MLForecastAutoLGBM:
+    season_length: ${_freq.season_length}
+    feature_space:
+      lags:
+        - ${_freq.auto_lags_short}
+        - ${_freq.auto_lags_season}
+        - ${_freq.auto_lags_long}
+      date_features:
+        - ["hour"]
+        - ["minute", "hour"]
+        - ["minute", "hour", "dayofweek"]
+      target_transforms:
+        - "none"
+        - "differences_1"
+      lag_transforms:
+        - "none"
+        - "${_freq.mlforecast_rolling_mean}"
+        - "${_freq.mlforecast_rolling_mean_season}"
+
+temp_path: /Volumes/mmf/tmp/partitions
