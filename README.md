@@ -14,6 +14,7 @@ Get started now!
 
 Use a cluster with [Databricks Runtime 18 for ML](https://docs.databricks.com/aws/en/release-notes/runtime/18ml) or later for all model classes (local, global, and foundation).
 
+- Dec 2026: Added **sub-hourly frequencies**: `freq="1min"`, `"5min"`, `"15min"` (and any `"<n>min"` where n divides 60), for the 15-minute European power markets and minute-level imbalance data. See [Sub-hourly frequencies](#sub-hourly-frequencies). ([lbruand-db](https://github.com/lbruand-db))
 - Dec 2026: Added **calibrated prediction intervals** (`calibrate_intervals`) for every model, including those without native intervals. It runs on CPU after the forecast jobs, without re-running the models. See [Calibrated intervals](#calibrated-intervals). [MMF Agent](https://github.com/databricks-industry-solutions/many-model-forecasting/tree/main/skills/) supports it too. ([lbruand-db](https://github.com/lbruand-db))
 - Nov 2026: Added **prediction intervals** (`prediction_intervals={"enabled": True}`) for the models that have them: statsforecast, Chronos, TimesFM, Moirai, SKTimeProphet and the FoundationForecast models. See [Prediction Intervals](#prediction-intervals) and try the [notebook](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/prediction_intervals/prediction_intervals.ipynb). [MMF Agent](https://github.com/databricks-industry-solutions/many-model-forecasting/tree/main/skills/) supports them too, and reports their coverage. ([lbruand-db](https://github.com/lbruand-db))
 - Oct 2026: Added 19 foundation models through [foundationforecast](https://github.com/TimeCopilot/foundationforecast) (`FF*` models): Chronos-2, TimesFM 2.5 and 3.0, TiRex 2, Toto and Toto 2, FlowState, PatchTST-FM, Tafsut, T0 and Timestral. They run on a single-GPU classic cluster or on serverless GPU (AI v6). Try the [daily](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_daily.ipynb), [weekly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_weekly.ipynb) and [monthly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_monthly.ipynb) notebooks, and see [FoundationForecast models](#foundationforecast-models) for licenses and limitations. [MMF Agent](https://github.com/databricks-industry-solutions/many-model-forecasting/tree/main/skills/) supports them too, and now recommends serverless GPU for all GPU model classes.
@@ -153,7 +154,7 @@ run_forecast(
 - `group_id` is a column storing the unique id that groups your dataset to each time series.
 - `date_col` is your time column name.
 - `target` is your target column name.
-- `freq` is your prediction frequency. "H" for hourly, "D" for daily, "W" for weekly and "M" for monthly are supported. Note that `freq` supported is as per the model basis, hence check the model documentation carefully. See the **Timestamp Alignment Requirements** section below for frequency-specific date formatting rules.
+- `freq` is your prediction frequency. "H" for hourly, "D" for daily, "W" for weekly and "M" for monthly are supported, and the sub-hourly "1min", "5min" and "15min" (any "<n>min" where n divides 60, such as "10min" or "30min"): see [Sub-hourly frequencies](#sub-hourly-frequencies). Note that `freq` supported is as per the model basis, hence check the model documentation carefully. See the **Timestamp Alignment Requirements** section below for frequency-specific date formatting rules.
 - `prediction_length` is your forecasting horizon in the number of steps.
 - `backtest_length` specifies how many historical time points you use for backtesting. 
 - `stride` is the number of steps in which you update your backtesting trial start date when going from one trial to the next.
@@ -179,6 +180,7 @@ The `ds` (timestamp) column in `train_data` and `scoring_data` **must** be align
 | `D` (daily)   | Any valid date               | `2024-01-15`               |
 | `W` (weekly)  | **Sunday** (end of ISO week) | `2024-01-14` (a Sunday)    |
 | `M` (monthly) | **Last day of the month**    | `2024-01-31`, `2024-02-29` |
+| `1min`, `5min`, `15min`, … (sub-hourly) | **On the n-minute grid**, timezone-naive UTC | `2024-01-15 08:45:00` (15min) |
 
 
 This is required because the backtesting engine uses `pd.offsets.MonthEnd` for monthly offsets and `pd.DateOffset(weeks=...)` for weekly offsets. If your source data uses different conventions (e.g. first-of-month or Monday-anchored weeks), align the dates during data preparation:
@@ -189,7 +191,29 @@ CAST(DATE_TRUNC('week', date_col) + INTERVAL 6 DAY AS TIMESTAMP) AS ds
 
 -- Monthly: align to month-end
 CAST(LAST_DAY(date_col) AS TIMESTAMP) AS ds
+
+-- Sub-hourly: floor to the n-minute grid (900 s = 15 minutes; 300 s = 5 minutes; 60 s = 1 minute), keep the time
+TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS(date_col) / 900) * 900) AS ds
 ```
+
+#### Sub-hourly frequencies
+
+MMF forecasts at 1-, 5- and 15-minute steps, for example the 15-minute products of European power markets (day-ahead, intraday and the imbalance settlement period) or per-minute imbalance data. `freq` takes `"<n>min"` for any n that divides 60: `"1min"`, `"2min"`, `"3min"`, `"4min"`, `"5min"`, `"6min"`, `"10min"`, `"12min"`, `"15min"`, `"20min"` and `"30min"`. The pandas aliases `"min"`, `"1T"`, `"5T"`, `"15T"` and `"15MIN"` (any case) are normalised to the same codes; any other value raises `UnsupportedFrequencyError`. `calibrate_intervals` and `run_reconciliation_multilevel` take the same codes.
+
+- **Steps.** `prediction_length`, `backtest_length` and `stride` are in steps of the frequency. At 15min, one day is 96 steps: a day-ahead forecast is `prediction_length=96`, a backtest over the last week is `backtest_length=672` and a daily refit is `stride=96`. At 5min, one hour is 12 steps and one day 288; at 1min, one hour is 60 steps and one day 1,440. `train_predict_ratio` counts steps too: with `train_predict_ratio=2` and `prediction_length=96`, each series needs at least 192 steps (2 days at 15min) before the backtest period.
+- **Timestamps.** Sub-hourly timestamps keep their time of day, and must fall on the n-minute grid (`ts == ts.floor("15min")`). With `data_quality_check=True`, MMF floors misaligned timestamps onto the grid, as it normalises daily timestamps to midnight, and removes a series that has two timestamps in one step; gaps are then detected, and resampled with `resample=True`, on the n-minute grid. Without `data_quality_check`, MMF only logs a warning that counts the misaligned timestamps.
+- **Time zones.** Use timezone-naive UTC timestamps, and keep the Spark session time zone (`spark.sql.session.timeZone`) and the driver in UTC, which is the Databricks default. In local time, a day at a daylight-saving change has 92 or 100 quarter-hours (1,380 or 1,500 minutes): that shows up as missing or repeated timestamps, and the seasonal models lose their alignment.
+- **Seasonality.** The sub-hourly base configuration, [mmf_sa/forecasting_conf_subhourly.yaml](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/mmf_sa/forecasting_conf_subhourly.yaml), sets the season of every seasonal model in steps of the run's frequency, so no model keeps the daily default `season_length: 7` of `models_conf.yaml`:
+
+  | `freq` | Steps per hour | Steps per day | Default `season_length` | Secondary season (MFLES) |
+  | ------ | -------------- | ------------- | ----------------------- | ------------------------ |
+  | `15min` | 4  | 96    | 96 (a day)   | 672 (a week) |
+  | `5min`  | 12 | 288   | 288 (a day)  | 2,016 (a week) |
+  | `1min`  | 60 | 1,440 | **60 (an hour)** | 1,440 (a day) |
+
+  The season is a day when a day has at most 288 steps (10min: 144, 30min: 48), and an hour otherwise: a daily season of 1,440 steps is impractical for the seasonal statistical models. The same base configuration sets the MLForecast lags (`[1, 4, 96]` at 15min, `[1, 12, 288]` at 5min, `[1, 15, 60, 1440]` at 1min) and date features (`minute`, `hour`, `dayofweek`), and the NeuralForecast `input_size` (two seasons) and NHITS pooling. Override any of them per model, e.g. `conf={"models": {"StatsForecastAutoETS": {"model_spec": {"season_length": 1440}}}}`.
+- **AutoARIMA.** `StatsForecastAutoArima` is not in the default sub-hourly models: a seasonal ARIMA takes about 160 s for one 15-minute series of 14 days at a season of 96 steps, and more than 4 minutes at 288 (5min) or 60 (1min) steps. At a sub-hourly frequency it raises a `ConfigurationError` when its `season_length` is above 24; set `model_spec.season_length` to 24 or less (e.g. 4, an hour at 15min) to run it anyway, or use AutoETS, AutoTheta, AutoMFLES or AutoTBATS, which fit a daily season in seconds.
+- **Foundation models** read at most their context: Chronos-Bolt 2,048 steps (21 days at 15min, 7 days at 5min, 34 hours at 1min), Chronos-2 8,192 steps (85 days at 15min, 5.7 days at 1min), TimesFM 2.5 512 steps by default (`context_len`; 5.3 days at 15min). They truncate a longer history themselves. Chronos-Bolt forecasts 64 steps at once and rolls out longer horizons, such as a day at 15min (96 steps), autoregressively.
 
 To modify the model hyperparameters, change the values in [mmf_sa/models/models_conf.yaml](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/mmf_sa/models/models_conf.yaml) or overwrite these values, for example, in [mmf_sa/forecasting_conf_daily.yaml](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/mmf_sa/forecasting_conf_daily.yaml) if your frequency is `D`. 
 
