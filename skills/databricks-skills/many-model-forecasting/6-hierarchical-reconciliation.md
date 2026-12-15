@@ -27,7 +27,7 @@ Applies hierarchical reconciliation to MMF forecasts produced independently per 
 | `catalog` | From prior skills | Unity Catalog name |
 | `schema` | From prior skills | Schema name |
 | `use_case` | From Skill 1 | Use case name (prefixes output table) |
-| `freq` | Auto-detected | Frequency code — H \| D \| W \| M |
+| `freq` | Auto-detected | Frequency code — H \| D \| W \| M \| sub-hourly `{n}min` (e.g. `15min`) |
 | `date_col` | `ds` | Date column name in best_models tables |
 | `target` | `y` | Target column name in best_models tables |
 | `reconciliation_method` | `MinTrace` | Reconciliation method — see Step 3 |
@@ -103,7 +103,8 @@ SELECT ds FROM {first_level_best_models_table} WHERE ds IS NOT NULL LIMIT 1000
 ```
 
 Compute the median gap between consecutive distinct `ds` values:
-- Gap ≈ 1 day → `D`; gap ≈ 7 days → `W`; gap ≈ 28–31 days → `M`; gap < 1 day → `H`
+- Gap ≈ 1 day → `D`; gap ≈ 7 days → `W`; gap ≈ 28–31 days → `M`; gap ≈ 1 hour → `H`
+- Gap < 1 hour → `{n}min`, where n is the median gap in minutes (1, 2, 3, 4, 5, 6, 10, 12, 15, 20 or 30)
 
 Do NOT narrate this detection. If freq was already known from prior skills, carry it forward.
 Only ask if the gap is ambiguous:
@@ -116,8 +117,9 @@ AskUserQuestion:
    (b) Weekly (W)
    (c) Monthly (M)
    (d) Hourly (H)
+   (e) Sub-hourly (the step in minutes: 1min, 5min, 15min, ...)
 
-   Options: [a, b, c, d]"
+   Options: [a, b, c, d, e]"
 ```
 
 ### ⛔ STOP GATE — Step 2: Confirm membership table

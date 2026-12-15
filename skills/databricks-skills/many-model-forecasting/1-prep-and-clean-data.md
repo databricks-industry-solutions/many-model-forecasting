@@ -203,14 +203,30 @@ FROM (
 
 **Interpretation:**
 
-- `avg_gap` < 0.1 = **Hourly** (`freq=H`)
 - `avg_gap` ~1 = **Daily** (`freq=D`)
 - `avg_gap` ~7 = **Weekly** (`freq=W`)
 - `avg_gap` ~28-31 = **Monthly** (`freq=M`)
+- `avg_gap` < 0.1 = **Hourly or sub-hourly**: run the median-gap query below. `DATEDIFF` counts whole days, so it cannot tell them apart.
+
+**Hourly or sub-hourly (`avg_gap` < 0.1) — measure the median gap in minutes:**
+
+```sql
+SELECT PERCENTILE_APPROX(diff_min, 0.5) AS median_gap_min
+FROM (
+  SELECT (UNIX_SECONDS({ds_col}) - LAG(UNIX_SECONDS({ds_col})) OVER (PARTITION BY {unique_id_col} ORDER BY {ds_col})) / 60.0 AS diff_min
+  FROM {catalog}.{schema}.{table_name}
+) sub WHERE diff_min IS NOT NULL
+```
+
+- `median_gap_min` = 60 → **Hourly** (`freq=H`)
+- `median_gap_min` = n, with n ∈ {1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30} → **Sub-hourly** (`freq={n}min`, e.g. `freq=15min`)
+- Any other value (e.g. 7 or 45 minutes) → not supported. Ask the user to resample the data to one of the supported steps.
+
+**Sub-hourly data must be UTC.** Run `SELECT current_timezone()`; it must return `UTC`, and `{ds_col}` must hold UTC wall-clock times. If the source stores local time, convert it before alignment (e.g. `CONVERT_TIMEZONE('Europe/Paris', 'UTC', {ds_col})`). Local time has 23- or 25-hour days at daylight-saving changes, which leave gaps or duplicate timestamps.
 
 Report the detected frequency to the user.
 
-**Persist the result as `{freq}` ∈ `{H, D, W, M}` for the rest of the skill.** Every subsequent SQL block (Step 6 and its verification, Step 6a, and the imputation/anomaly steps) MUST be selected by `{freq}` — the agent does NOT pick a template freely. **For `{freq} == "M"` and `{freq} == "W"` the date-alignment rule in Step 6 is mandatory and is verified by the Step 6 verification — it is not optional and cannot be skipped.**
+**Persist the result as `{freq}` ∈ `{H, D, W, M}` or a sub-hourly code `{n}min` for the rest of the skill.** Every subsequent SQL block (Step 6 and its verification, Step 6a, and the imputation/anomaly steps) MUST be selected by `{freq}` — the agent does NOT pick a template freely. **For `{freq} == "M"` and `{freq} == "W"` the date-alignment rule in Step 6 is mandatory and is verified by the Step 6 verification — it is not optional and cannot be skipped. The same holds for a sub-hourly `{freq}`: the grid alignment in Step 6 is mandatory.**
 
 ### ⛔ STOP GATE — Step 5: Validate with user
 
@@ -233,6 +249,10 @@ AskUserQuestion:
    {if detected_freq == "W"}:
    • Date alignment: All dates will be aligned to ISO-week-end (Sunday) via
                      DATE_TRUNC('week', {ds_col}) + INTERVAL 6 DAY. SUM-aggregated.
+   {if detected_freq is sub-hourly, n min}:
+   • Date alignment: All timestamps will be floored to the {n}-minute grid (UTC, kept as TIMESTAMP).
+                     Values within the same {n}-minute step will be aggregated: AVG for a rate or
+                     price, SUM for a volume (confirm which).
 
    ⚠️  The target variable (y) determines what will be forecasted.
    Please confirm or correct:
@@ -357,9 +377,11 @@ Store the answer as `{future_regressor_source}` (`same_table` or the name of the
 > - Using the Daily template (`CAST({ds_col} AS DATE)`) when `{freq} == "M"` or `{freq} == "W"`.
 > - Omitting `SUM(...)` and `GROUP BY` for `{freq} ∈ {W, M}`.
 > - Casting monthly dates to `TIMESTAMP` or to the raw source date.
+> - Using the Hourly template (no grid floor, no aggregation) for a sub-hourly `{freq}`.
 >
 > For `{freq} == "M"`, every produced `ds` value MUST satisfy `ds = LAST_DAY(ds)`.
 > For `{freq} == "W"`, every produced `ds` value MUST satisfy `ds = DATE_TRUNC('week', ds) + INTERVAL 6 DAY`.
+> For a sub-hourly `{freq}` of n minutes, every produced `ds` value MUST satisfy `ds = TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS(ds) / (n * 60)) * (n * 60))`.
 >
 > **The Step 6 verification (immediately below) runs SQL assertions that abort and re-create the table if these rules are violated. The verification is not optional.**
 
@@ -415,7 +437,22 @@ WHERE {y_col} IS NOT NULL
 GROUP BY {unique_id_col}, LAST_DAY({ds_col})
 ```
 
-If exogenous regressors were selected, include them as additional columns (use `SUM` for numeric regressors when aggregating, and `FIRST` or `MAX` for categorical regressors when aggregating).
+**Sub-hourly (`freq={n}min`, e.g. `freq=15min`) — floor timestamps to the n-minute grid and aggregate:**
+
+```sql
+CREATE OR REPLACE TABLE {catalog}.{schema}.{use_case}_train_data AS
+SELECT
+    CAST({unique_id_col} AS STRING) AS unique_id,
+    CAST(TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS({ds_col}) / ({n} * 60)) * ({n} * 60)) AS TIMESTAMP) AS ds,
+    AVG(CAST({y_col} AS DOUBLE)) AS y
+FROM {catalog}.{schema}.{table_name}
+WHERE {y_col} IS NOT NULL
+GROUP BY {unique_id_col}, TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS({ds_col}) / ({n} * 60)) * ({n} * 60))
+```
+
+Use `AVG` for a rate or price and `SUM` for a volume (confirmed in Step 5). Duplicate timestamps that fall in the same step (e.g. 14:07:00 and 14:08:30 at 15min) are aggregated, not kept. For `freq=1min`, `DATE_TRUNC('MINUTE', {ds_col})` is an equivalent grid floor.
+
+If exogenous regressors were selected, include them as additional columns (use `SUM` for numeric regressors when aggregating, and `FIRST` or `MAX` for categorical regressors when aggregating). For sub-hourly data, aggregate numeric regressors with the same function as the target.
 
 Verify creation:
 
@@ -441,6 +478,14 @@ WHERE ds <> LAST_DAY(ds)
 SELECT COUNT(*) AS misaligned_rows
 FROM {catalog}.{schema}.{use_case}_train_data
 WHERE ds <> DATE_TRUNC('week', ds) + INTERVAL 6 DAY
+```
+
+**Sub-hourly (`freq={n}min`):** every `ds` must be on the n-minute grid (replace `{n}` with the step, e.g. `15`):
+
+```sql
+SELECT COUNT(*) AS misaligned_rows
+FROM {catalog}.{schema}.{use_case}_train_data
+WHERE ds <> TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS(ds) / ({n} * 60)) * ({n} * 60))
 ```
 
 **Daily (`freq=D`) and Hourly (`freq=H`):** no alignment check required (any date / timestamp value is valid). Skip this step.
@@ -500,7 +545,7 @@ JOIN (
 ) t ON s.unique_id = t.unique_id
 ```
 
-Adjust the `CAST({ds_col} ...)` and date filtering to match the detected frequency (TIMESTAMP for hourly, DATE for daily/weekly/monthly). For weekly/monthly frequencies, apply the same alignment logic as Step 6 (e.g., `DATE_TRUNC('week', ...) + INTERVAL 6 DAY` for weekly, `LAST_DAY(...)` for monthly) and aggregate regressors accordingly.
+Adjust the `CAST({ds_col} ...)` and date filtering to match the detected frequency (TIMESTAMP for hourly and sub-hourly, DATE for daily/weekly/monthly). For weekly/monthly frequencies, apply the same alignment logic as Step 6 (e.g., `DATE_TRUNC('week', ...) + INTERVAL 6 DAY` for weekly, `LAST_DAY(...)` for monthly) and aggregate regressors accordingly. For sub-hourly frequencies, floor `ds` to the n-minute grid and aggregate as in the sub-hourly template of Step 6 (`TIMESTAMP_SECONDS(FLOOR(UNIX_SECONDS(...) / (n * 60)) * (n * 60))`).
 
 > ⛔ **The Step 6 verification applies to `{use_case}_scoring_data` as well.** After creating it, re-run the matching `misaligned_rows` check against `{use_case}_scoring_data`. If `misaligned_rows > 0`, abort and re-create the scoring table — `run_forecast` aligns scoring rows to training rows by exact `(unique_id, ds)` match, so any drift here silently breaks scoring.
 
@@ -857,6 +902,7 @@ The `SEQUENCE` interval changes by frequency:
 - Hourly (`freq=H`): `INTERVAL 1 HOUR`
 - Daily (`freq=D`): `INTERVAL 1 DAY`
 - Weekly (`freq=W`): `INTERVAL 7 DAY`
+- Sub-hourly (`freq={n}min`): `INTERVAL {n} MINUTE` (e.g. `INTERVAL 15 MINUTE`)
 - Monthly (`freq=M`): see the drift-safe pattern below — do NOT sequence directly on month-end dates.
 
 > ⛔ **MANDATORY for `freq=M` — drift-safe month spine.** For monthly data, `{use_case}_train_data.ds` values are month-END dates (`LAST_DAY`). You MUST NOT build the spine as `SEQUENCE(min_ds, max_ds, INTERVAL 1 MONTH)` directly: `SEQUENCE` computes `start + i·months`, so a start on the 30th/28th (a short-month end) lands on the 30th/28th of every later month, which is **not** the true last day of 31-day months. The `LEFT JOIN ... ON sp.expected_ds = t.ds` then misses every 31-day month and reports ~58% phantom "missing" for any series whose first month is a 30- or 28-day month. Instead, sequence on month-**starts** and wrap each element in `LAST_DAY(...)` so every generated `ds` is the true month-end (which is exactly what MMF requires and what the Step 6 verification checks):
@@ -872,7 +918,7 @@ The `SEQUENCE` interval changes by frequency:
 > )
 > ```
 >
-> The resulting spine dates are still month-end (`LAST_DAY`), so the join to `{use_case}_train_data` matches correctly and the Step 6 verification check (`ds <> LAST_DAY(ds)`) still passes. Hourly/Daily/Weekly spines are unaffected — sequencing directly on the actual dates is exact for those frequencies (weekly steps of 7 days preserve the ISO-week-end Sunday).
+> The resulting spine dates are still month-end (`LAST_DAY`), so the join to `{use_case}_train_data` matches correctly and the Step 6 verification check (`ds <> LAST_DAY(ds)`) still passes. Hourly/sub-hourly/Daily/Weekly spines are unaffected — sequencing directly on the actual dates is exact for those frequencies (weekly steps of 7 days preserve the ISO-week-end Sunday).
 
 Before presenting the summary, also identify series with **trailing gaps** — i.e., series whose last observed data point is earlier than the global maximum date:
 
@@ -1225,7 +1271,7 @@ Replace these placeholders:
 - `{unique_id_col}` → source column mapped to `unique_id`
 - `{ds_col}` → source column mapped to `ds`
 - `{y_col}` → source column mapped to `y`
-- `{freq}` → detected or user-specified frequency (`H`, `D`, `W`, `M`)
+- `{freq}` → detected or user-specified frequency (`H`, `D`, `W`, `M`, or sub-hourly `{n}min`, e.g. `15min`)
 - `{static_features}`, `{dynamic_future_numerical}`, `{dynamic_future_categorical}`, `{dynamic_historical_numerical}`, `{dynamic_historical_categorical}` → the Step 5a covariate columns as Python list literals, e.g. `["price", "promo"]`; `[]` when a group is unused
 - `{scoring_source_table}` → table holding the future regressor values (table name only), from the Step 5a future-values question: the source table for option (a), the separate table for option (b), `""` when there are no dynamic future covariates
 - `{scoring_unique_id_col}`, `{scoring_ds_col}` → the id and date columns of `{scoring_source_table}` (`""` when it is `""`)
@@ -1286,7 +1332,7 @@ AskUserQuestion:
 
 - A conversation-carried `**{forecast_problem_brief}`** (3–6 lines) for downstream skills and optional research scoping
 - A conversation-carried **`{target_kind}`** (`volume`, `rate`, `price` or `other`), checked and stored by Skill 2
-- A Delta table `<catalog>.<schema>.{use_case}_train_data` with columns `unique_id` (STRING), `ds` (DATE for D/W/M, TIMESTAMP for H), `y` (DOUBLE), plus any exogenous regressor columns. **When exogenous regressors are present, every row with a non-NULL `y` is guaranteed to have non-NULL covariate values** (Step 7d fills covariates on backfilled gap/trailing rows), so regressor-using local models like `StatsForecastAutoArima` do not hit `exog contains inf or nans` — this is what lets Skills 4/5 run with `data_quality_check=False`.
+- A Delta table `<catalog>.<schema>.{use_case}_train_data` with columns `unique_id` (STRING), `ds` (DATE for D/W/M, TIMESTAMP for H and sub-hourly), `y` (DOUBLE), plus any exogenous regressor columns. **When exogenous regressors are present, every row with a non-NULL `y` is guaranteed to have non-NULL covariate values** (Step 7d fills covariates on backfilled gap/trailing rows), so regressor-using local models like `StatsForecastAutoArima` do not hit `exog contains inf or nans` — this is what lets Skills 4/5 run with `data_quality_check=False`.
 - A Delta table `<catalog>.<schema>.{use_case}_cleaning_report` with columns: `unique_id`, `original_count`, `final_count`, `missing_filled`, `imputation_method`, `anomalies_capped`, `iqr_multiplier`, `excluded`, `exclusion_reason`
 - **(If dynamic future regressors)** A Delta table `<catalog>.<schema>.{use_case}_scoring_data` with columns `unique_id` (STRING), `ds` (DATE/TIMESTAMP — future dates only), all `static_features` columns (joined from `train_data`), plus all dynamic future regressor columns. Does NOT include `y` or `dynamic_historical_`* columns — `run_forecast` unions this with `train_data` via `allowMissingColumns=True`. This table is passed as `scoring_data` to `run_forecast` in Skill 4. **Reconciled with `train_data` in Step 8d** so it contains no series that were excluded from training — this guarantees no orphan (all-NULL-`y`) group reaches the pipeline, which is what allows Skills 4/5 to run with `data_quality_check=False`.
 - Exogenous regressor column lists carried forward: `{static_features}`, `{dynamic_future_numerical}`, `{dynamic_future_categorical}`, `{dynamic_historical_numerical}`, `{dynamic_historical_categorical}`
@@ -1295,6 +1341,7 @@ AskUserQuestion:
 - **Frequency alignment guarantees** (verified by the Step 6 verification):
   - For `freq=M`, every `ds` value in `{use_case}_train_data` (and `{use_case}_scoring_data` if produced) is the last day of its month.
   - For `freq=W`, every `ds` value is an ISO-week-end (Sunday).
+  - For a sub-hourly `freq={n}min`, every `ds` value in `{use_case}_train_data` (and `{use_case}_scoring_data` if produced) falls on the n-minute grid, in UTC.
   - For `freq=D` and `freq=H`, no alignment transformation is applied.
 
 ## ⛔ Step-transition gate — Ask the user before moving on
