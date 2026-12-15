@@ -12,6 +12,8 @@ scoring_output hold every series and model, with backtest windows and forecast d
 Dates avoid daylight-saving changes: the local test session converts timestamps in the machine's time zone, where
 Databricks runs in UTC (see the README).
 """
+import os
+
 import mlflow
 import numpy as np
 import pandas as pd
@@ -42,10 +44,14 @@ def spark(spark_session):
 
 
 @pytest.fixture(scope="module")
-def tmp(tmp_path_factory, spark):
+def tmp(tmp_path_factory, spark, request):
     path = tmp_path_factory.mktemp("subhourly_e2e")
+    # An earlier test can leave the working directory deleted (fixtures.temp_dir removes the directory it changed
+    # into), and some imports (transformers, through torchmetrics) resolve relative paths against it.
+    os.chdir(path)
     mlflow.set_tracking_uri(f"sqlite:///{path}/mlruns.db")
-    return path
+    yield path
+    os.chdir(request.config.rootpath)
 
 
 def _panel(freq, days, season, n_series=3, seed=0):
