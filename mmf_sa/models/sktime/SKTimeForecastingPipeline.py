@@ -31,11 +31,7 @@ class SKTimeForecastingPipeline(ForecastingRegressor):
     def prepare_data(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy().fillna(0)
         df[self.params.target] = df[self.params.target].clip(0)
-        freq = self.params.freq
-        if freq == "H":
-            freq = "h"
-        elif freq == "M":
-            freq = "ME"
+        freq = self.frequency.alias
         date_idx = pd.date_range(
             start=df[self.params.date_col].min(),
             end=df[self.params.date_col].max(),
@@ -70,11 +66,7 @@ class SKTimeForecastingPipeline(ForecastingRegressor):
         self.fit(_df)
         fh = ForecastingHorizon(np.arange(1, self.params.prediction_length + 1))
         pred_df = self.model.predict(fh)
-        freq = self.params.freq
-        if freq == "H":
-            freq = "h"
-        elif freq == "M":
-            freq = "ME"
+        freq = self.frequency.alias
         date_idx = pd.date_range(
             _df.index.max().to_timestamp(freq=self.params.freq) + self.one_ts_offset,
             _df.index.max().to_timestamp(freq=self.params.freq) + self.prediction_length_offset,

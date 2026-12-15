@@ -3,6 +3,8 @@
 intervals.spark computes the features and classes (series_features, classify).
 """
 
+from mmf_sa.frequency import FREQUENCIES
+
 
 # Syntetos-Boylan thresholds (Syntetos, Boylan and Croston, 2005).
 SB_ADI = 1.32
@@ -14,10 +16,12 @@ ABC_SHARES = (0.80, 0.95)
 
 
 # Season length of the seasonal-naive scale, and length of the history used for the scale
-# and the classes (the periods just before the first backtest window), per frequency.
-SEASON_LENGTH = {"H": 24, "D": 7, "W": 52, "M": 12}
+# and the classes (the periods just before the first backtest window), per frequency code:
+# H 24 and 24 * 28, D 7 and 365, W 52 and 104, M 12 and 24; a sub-hourly frequency uses its default season
+# (mmf_sa.frequency: 96 at 15min, 288 at 5min, 60 at 1min) and 28 seasons of history, as H does.
+SEASON_LENGTH = {code: f.season_length for code, f in FREQUENCIES.items()}
 
-FEATURE_PERIODS = {"H": 24 * 28, "D": 365, "W": 104, "M": 24}
+FEATURE_PERIODS = {code: f.feature_periods for code, f in FREQUENCIES.items()}
 
 COMPUTED_GROUP_COLS = ("abc_xyz", "sb_class", "abc_class", "xyz_class")
 

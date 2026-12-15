@@ -14,6 +14,7 @@ from sktime.performance_metrics.forecasting import (
 )
 import mlflow
 from mmf_sa.exceptions import DataPreparationError, ModelPredictionError, UnsupportedMetricError
+from mmf_sa import frequency as _frequency
 from mmf_sa.intervals.quantiles import (
     MIN_SAMPLES_FOR_QUANTILES, forecast_levels, quantile_columns, quantile_maps, sorted_quantiles,
 )
@@ -175,20 +176,15 @@ class ForecastingRegressor(BaseEstimator, RegressorMixin):
 
     def __init__(self, params):
         self.params = params
-        self.freq = params["freq"].upper()[0]
-        self.one_ts_offset = (
-            pd.offsets.MonthEnd(1) if self.freq == "M" else
-            pd.DateOffset(weeks=1) if self.freq == "W" else
-            pd.DateOffset(days=1) if self.freq == "D" else
-            pd.DateOffset(hours=1) if self.freq == "H" else
-            None
-        )
+        # self.freq is the canonical MMF code ("H", "D", "W", "M", "15min", ...). Codes MMF does not support keep the
+        # first letter, upper-cased, as before (and get no offsets).
+        self.frequency = _frequency.try_parse(params["freq"])
+        if self.frequency is None and str(params["freq"])[:1].upper() in ("H", "D", "W", "M"):
+            self.frequency = _frequency.parse(str(params["freq"])[:1].upper())
+        self.freq = self.frequency.code if self.frequency is not None else params["freq"].upper()[0]
+        self.one_ts_offset = self.frequency.offset(1) if self.frequency is not None else None
         self.prediction_length_offset = (
-            pd.offsets.MonthEnd(params["prediction_length"]) if self.freq == "M" else
-            pd.DateOffset(weeks=params["prediction_length"]) if self.freq == "W" else
-            pd.DateOffset(days=params["prediction_length"]) if self.freq == "D" else
-            pd.DateOffset(hours=params["prediction_length"]) if self.freq == "H" else
-            None
+            self.frequency.offset(params["prediction_length"]) if self.frequency is not None else None
         )
 
     def model_name(self) -> str:
@@ -253,13 +249,7 @@ class ForecastingRegressor(BaseEstimator, RegressorMixin):
         Returns: res_df (pd.DataFrame): A pandas DataFrame.
         """
         stride = int(self.params["stride"]) # Read in stride
-        stride_offset = (
-            pd.offsets.MonthEnd(stride) if self.freq == "M" else
-            pd.DateOffset(weeks=stride) if self.freq == "W" else
-            pd.DateOffset(days=stride) if self.freq == "D" else
-            pd.DateOffset(hours=stride) if self.freq == "H" else
-            None
-        )
+        stride_offset = self.frequency.offset(stride) if self.frequency is not None else None
         df = df.copy().sort_values(by=[self.params["date_col"]])
         end_date = df[self.params["date_col"]].max() # Last date from the training data
         # Offsets the timestamp: e.g. if it's in the middle of the month for a monthly time series, makes it the end of the month
