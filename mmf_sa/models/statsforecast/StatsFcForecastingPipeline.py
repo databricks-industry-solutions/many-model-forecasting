@@ -20,9 +20,20 @@ from statsforecast.models import (
     SeasonalNaive,
 )
 from mmf_sa.models.abstract_model import ForecastingRegressor
-from mmf_sa.exceptions import MissingFeatureError, DataPreparationError
+from omegaconf import ListConfig
+from mmf_sa.exceptions import ConfigurationError, MissingFeatureError, DataPreparationError
 from mmf_sa.intervals.config import central_levels
 from mmf_sa.intervals.quantiles import QUANTILE_COLUMN_PREFIX, quantile_key
+
+
+# Largest season of a seasonal AutoARIMA on sub-hourly data. Its fit time grows quickly with the season: a single
+# 15-minute series of 14 days takes about 160 s at a daily season of 96 steps, and longer seasons take longer still.
+MAX_SUBHOURLY_ARIMA_SEASON = 24
+
+
+def _season_lengths(value):
+    """season_length as statsforecast takes it: an int, or a list of ints for the models with several seasons."""
+    return [int(v) for v in value] if isinstance(value, (list, tuple, ListConfig)) else value
 
 
 class StatsFcForecaster(ForecastingRegressor):
@@ -212,8 +223,18 @@ class StatsFcAutoArima(StatsFcForecaster):
 
     def __init__(self, params):
         super().__init__(params)
+        season_length = self.params.model_spec.season_length
+        if self.frequency is not None and self.frequency.is_subhourly and season_length > MAX_SUBHOURLY_ARIMA_SEASON:
+            per_hour = self.frequency.steps_per_hour
+            hint = f"{per_hour} (one hour)" if per_hour <= MAX_SUBHOURLY_ARIMA_SEASON else "1 (no season)"
+            raise ConfigurationError(
+                f"StatsForecastAutoArima: a seasonal ARIMA with season_length={season_length} at freq={self.freq} "
+                f"takes minutes per series. Set model_spec.season_length to {MAX_SUBHOURLY_ARIMA_SEASON} or less, "
+                f"e.g. {hint}, to run it, or use StatsForecastAutoETS, StatsForecastAutoTheta or "
+                "StatsForecastAutoMfles for the longer season."
+            )
         self.model_spec = AutoARIMA(
-            season_length=self.params.model_spec.season_length,
+            season_length=season_length,
             approximation=self.params.model_spec.approximation,
         )
 
@@ -257,7 +278,7 @@ class StatsFcAutoTbats(StatsFcForecaster):
     def __init__(self, params):
         super().__init__(params)
         self.model_spec = AutoTBATS(
-            season_length=self.params.model_spec.season_length,
+            season_length=_season_lengths(self.params.model_spec.season_length),
             use_boxcox=self.params.model_spec.use_boxcox,
             bc_lower_bound=self.params.model_spec.bc_lower_bound,
             bc_upper_bound=self.params.model_spec.bc_upper_bound,
@@ -272,7 +293,7 @@ class StatsFcAutoMfles(StatsFcForecaster):
         super().__init__(params)
         self.model_spec = AutoMFLES(
             test_size=self.params.prediction_length,
-            season_length=self.params.model_spec.season_length,
+            season_length=_season_lengths(self.params.model_spec.season_length),
         )
 
 
