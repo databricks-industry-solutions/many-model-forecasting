@@ -203,13 +203,29 @@ def _mlforecast_freq(freq: str) -> str:
     return _FREQ_MAP.get(freq, freq)
 
 
+def _mape(df: pd.DataFrame, models: List[str]) -> pd.DataFrame:
+    """MAPE per series, with the backtest's zero handling (``metric_function("mape")``).
+
+    Like sktime, a zero actual divides by machine epsilon: a zero forecast of
+    it scores 0, any other forecast scores huge. ``utilsforecast.losses.mape``
+    drops these points instead, and scores a window of zeros NaN, which fails
+    the Optuna trial.
+    """
+    actual = df["y"].to_numpy(dtype=np.float64)
+    denominator = np.maximum(np.abs(actual), np.finfo(np.float64).eps)
+    errors = pd.DataFrame(
+        {m: np.abs(actual - df[m].to_numpy(dtype=np.float64)) / denominator for m in models}
+    )
+    return errors.groupby(df["unique_id"].to_numpy()).mean()
+
+
 # Losses ``MLForecastAutoLGBM`` can tune on, by the names of MMF's ``metric``
 # parameter, so tuning can rank trials the way the backtest ranks models.
 _TUNING_LOSSES = {
     "mae": ufl.mae,
     "mse": ufl.mse,
     "rmse": ufl.rmse,
-    "mape": ufl.mape,
+    "mape": _mape,
     "smape": ufl.smape,
 }
 
