@@ -116,6 +116,7 @@ models:
 
   MLForecastAutoLGBM:
     season_length: 7
+    loss:               # HPO loss: mae | mse | rmse | mape | smape; empty = the run metric
     feature_space:
       lags:
         - [1, 7]
