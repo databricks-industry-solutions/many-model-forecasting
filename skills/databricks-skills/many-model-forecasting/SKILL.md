@@ -228,7 +228,7 @@ See: [6-hierarchical-reconciliation.md](6-hierarchical-reconciliation.md)
 | **Global ML (CPU)** | MLForecastLGBM (fixed-hyperparameter LightGBM), MLForecastAutoLGBM (Optuna HPO + feature tuning) | ML cluster (single-node CPU) |
 | **Global DL (GPU)** | NeuralForecastAutoNHITS, AutoPatchTST, AutoRNN, AutoLSTM, AutoNBEATSx, AutoTiDE, and non-auto variants | Serverless GPU (one A10) or GPU cluster (single-node) |
 | **Foundation (GPU)** | ChronosBoltTiny/Mini/Small/Base, Chronos2, Chronos2Small, Chronos2Synth, TimesFM_2_5_200m | Serverless GPU (one A10) or GPU cluster (single-node) |
-| **Foundationforecast (GPU)** | FFChronos2, FFChronos2Small, FFTimesFM_2_5_200m, FFTimesFM_3_0, FFTiRex2, FFToto, FFToto2_22m/313m/1B, FFFlowState, FFPatchTSTFM_R2/R1, FFTafsutBase, FFT0Beta, FFT0Gamma, FFTimestral_5M/28M/123M/209M — zero-shot models from the `foundationforecast` package; 10 of them use known-future covariates | Serverless GPU (one A10) or its own GPU cluster (single-node, one GPU) |
+| **Foundationforecast (GPU)** | FFChronos2, FFChronos2Small, FFChronos3Tiny/Mini/Small/Base/Large, FFTimesFM_2_5_200m, FFTimesFM_3_0, FFTiRex2, FFToto, FFToto2_22m/313m/1B, FFFlowState, FFPatchTSTFM_R2/R1, FFTafsutBase, FFT0Beta, FFT0Gamma, FFTimestral_5M/28M/123M/209M — zero-shot models from the `foundationforecast` package; 15 of them use known-future covariates | Serverless GPU (one A10) or its own GPU cluster (single-node, one GPU) |
 
 `FFTimesFM_3_0` and `FFPatchTSTFM_R1` have non-commercial licenses. The `FFTimestral_*` models use Mistral's Modified MIT license, which requires a commercial license above USD 20M monthly revenue. Skill 3 shows these notes at model selection.
 

@@ -322,8 +322,8 @@ AskUserQuestion:
    X_df mechanism. If you supply these and a scoring table, global_ml is a
    strong default — see Skill 3 model selection.
 
-   Ten zero-shot foundationforecast models (FFChronos2, FFTimesFM_3_0,
-   FFTiRex2, FFT0*, FFTimestral_*, ...) also use these columns, with no
+   Fifteen zero-shot foundationforecast models (FFChronos2, FFChronos3*,
+   FFTimesFM_3_0, FFTiRex2, FFT0*, FFTimestral_*, ...) also use these columns, with no
    training. They use only dynamic future columns and ignore static and
    dynamic historical ones."
 ```
@@ -722,8 +722,9 @@ AskUserQuestion:
    between categories (e.g., 'holiday'=0 < 'none'=1 < 'sale'=2). This is
    acceptable for neural network models (global/foundation/foundationforecast) which
    learn non-linear mappings, but is statistically inappropriate for linear models
-   (StatsForecast). Of the foundationforecast models, only FFChronos2 and
-   FFChronos2Small could read the raw strings; the others need numeric codes, so
+   (StatsForecast). Of the foundationforecast models, only the Chronos-2 and
+   Chronos-3 ones (FFChronos2, FFChronos2Small, FFChronos3*) could read the raw
+   strings; the others need numeric codes, so
    encoding keeps every FF* model usable.
 
    How would you like to proceed?
