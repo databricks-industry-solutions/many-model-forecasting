@@ -534,6 +534,56 @@ models:
     batch_size: 16
     dtype: float32
 
+  FFChronos3Tiny:
+    module: mmf_sa.models.foundationforecast.FoundationForecastPipeline
+    model_class: FFChronos3Tiny
+    framework: FoundationForecast
+    model_type: foundation
+    native_intervals: true
+    license: apache-2.0
+    batch_size: 16
+    dtype: float32
+
+  FFChronos3Mini:
+    module: mmf_sa.models.foundationforecast.FoundationForecastPipeline
+    model_class: FFChronos3Mini
+    framework: FoundationForecast
+    model_type: foundation
+    native_intervals: true
+    license: apache-2.0
+    batch_size: 16
+    dtype: float32
+
+  FFChronos3Small:
+    module: mmf_sa.models.foundationforecast.FoundationForecastPipeline
+    model_class: FFChronos3Small
+    framework: FoundationForecast
+    model_type: foundation
+    native_intervals: true
+    license: apache-2.0
+    batch_size: 16
+    dtype: float32
+
+  FFChronos3Base:
+    module: mmf_sa.models.foundationforecast.FoundationForecastPipeline
+    model_class: FFChronos3Base
+    framework: FoundationForecast
+    model_type: foundation
+    native_intervals: true
+    license: apache-2.0
+    batch_size: 16
+    dtype: float32
+
+  FFChronos3Large:
+    module: mmf_sa.models.foundationforecast.FoundationForecastPipeline
+    model_class: FFChronos3Large
+    framework: FoundationForecast
+    model_type: foundation
+    native_intervals: true
+    license: apache-2.0
+    batch_size: 16
+    dtype: float32
+
   FFTimesFM_2_5_200m:
     module: mmf_sa.models.foundationforecast.FoundationForecastPipeline
     model_class: FFTimesFM_2_5_200m

@@ -24,6 +24,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXPECTED_REPOS = {
     "FFChronos2": "amazon/chronos-2",
     "FFChronos2Small": "autogluon/chronos-2-small",
+    "FFChronos3Tiny": "amazon/chronos-3-tiny",
+    "FFChronos3Mini": "amazon/chronos-3-mini",
+    "FFChronos3Small": "amazon/chronos-3-small",
+    "FFChronos3Base": "amazon/chronos-3-base",
+    "FFChronos3Large": "amazon/chronos-3-large",
     "FFTimesFM_2_5_200m": "google/timesfm-2.5-200m-pytorch",
     "FFTimesFM_3_0": "google/timesfm-3.0-pytorch",
     "FFTiRex2": "NX-AI/TiRex-2",
@@ -310,8 +315,12 @@ def test_predict_uses_driver_path_even_with_spark():
         model._predict_distributed(pd.DataFrame(), spark=object())
 
 
-COVARIATE_MODELS = {
-    "FFChronos2", "FFChronos2Small", "FFTimesFM_3_0", "FFTiRex2", "FFT0Beta", "FFT0Gamma",
+STRING_CATEGORICAL_MODELS = {
+    "FFChronos2", "FFChronos2Small",
+    "FFChronos3Tiny", "FFChronos3Mini", "FFChronos3Small", "FFChronos3Base", "FFChronos3Large",
+}
+COVARIATE_MODELS = STRING_CATEGORICAL_MODELS | {
+    "FFTimesFM_3_0", "FFTiRex2", "FFT0Beta", "FFT0Gamma",
     "FFTimestral_5M", "FFTimestral_28M", "FFTimestral_123M", "FFTimestral_209M",
 }
 DAILY = pd.date_range("2024-01-01", periods=24, freq="D")
@@ -322,7 +331,7 @@ def test_covariate_support_matches_foundationforecast_docs():
     supported = {name for name in EXPECTED_REPOS if getattr(ffp, name).supports_future_covariates}
     assert supported == COVARIATE_MODELS
     string_ok = {name for name in EXPECTED_REPOS if getattr(ffp, name).accepts_categorical_strings}
-    assert string_ok == {"FFChronos2", "FFChronos2Small"}
+    assert string_ok == STRING_CATEGORICAL_MODELS
 
 
 @pytest.mark.parametrize("name", sorted(COVARIATE_MODELS))
@@ -419,7 +428,7 @@ def test_string_categoricals_reach_chronos_2_unchanged():
     assert set(call["df"]["event"]) == {"sale", "none"}
 
 
-@pytest.mark.parametrize("name", sorted(COVARIATE_MODELS - {"FFChronos2", "FFChronos2Small"}))
+@pytest.mark.parametrize("name", sorted(COVARIATE_MODELS - STRING_CATEGORICAL_MODELS))
 def test_string_categoricals_must_be_encoded_for_other_models(name):
     model = make_model(name, dynamic_future_categorical=["event"])
     df = make_cov_df(DAILY).assign(event="none")

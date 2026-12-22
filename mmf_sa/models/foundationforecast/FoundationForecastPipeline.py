@@ -151,8 +151,8 @@ def check_covariates(pdf: pd.DataFrame, covariates, accepts_strings: bool, name:
         elif not accepts_strings:
             raise DataPreparationError(
                 f"{name}: covariate '{col}' has non-numeric dtype {pdf[col].dtype}. "
-                "Label-encode it to numbers first, or use FFChronos2 or FFChronos2Small, "
-                "which accept categorical values."
+                "Label-encode it to numbers first, or use a Chronos-2 or Chronos-3 model (FFChronos2*, "
+                "FFChronos3*), which accept categorical values."
             )
 
 
@@ -255,7 +255,7 @@ class FoundationForecastForecaster(ForecastingRegressor):
     hparams: Tuple[str, ...] = ()
     # Must match foundationforecast's supports_native_futr_exog() for the checkpoint.
     supports_future_covariates: bool = False
-    # Chronos-2 encodes non-numeric covariates itself; the other models cast them to float32.
+    # Chronos-2 and Chronos-3 encode non-numeric covariates themselves; the other models cast them to float32.
     accepts_categorical_strings: bool = False
     # Every adapter returns quantiles; native_quantile_range is set per family below (None: any level).
     native_quantiles_supported = True
@@ -595,6 +595,11 @@ class FFChronosForecaster(FoundationForecastForecaster):
     native_quantile_range = (0.01, 0.99)
 
 
+class FFChronos3Forecaster(FFChronosForecaster):
+    # The quantiles of the Chronos-3 checkpoints (chronos_config.quantiles).
+    native_quantile_range = (0.001, 0.999)
+
+
 class FFTimesFMForecaster(FoundationForecastForecaster):
     ff_class = "TimesFM"
     hparams = ("context_length", "batch_size")
@@ -672,6 +677,41 @@ class FFChronos2Small(FFChronosForecaster):
         super().__init__(params)
         self.params = params
         self.repo = "autogluon/chronos-2-small"
+
+
+class FFChronos3Tiny(FFChronos3Forecaster):
+    def __init__(self, params):
+        super().__init__(params)
+        self.params = params
+        self.repo = "amazon/chronos-3-tiny"
+
+
+class FFChronos3Mini(FFChronos3Forecaster):
+    def __init__(self, params):
+        super().__init__(params)
+        self.params = params
+        self.repo = "amazon/chronos-3-mini"
+
+
+class FFChronos3Small(FFChronos3Forecaster):
+    def __init__(self, params):
+        super().__init__(params)
+        self.params = params
+        self.repo = "amazon/chronos-3-small"
+
+
+class FFChronos3Base(FFChronos3Forecaster):
+    def __init__(self, params):
+        super().__init__(params)
+        self.params = params
+        self.repo = "amazon/chronos-3-base"
+
+
+class FFChronos3Large(FFChronos3Forecaster):
+    def __init__(self, params):
+        super().__init__(params)
+        self.params = params
+        self.repo = "amazon/chronos-3-large"
 
 
 class FFTimesFM_2_5_200m(FFTimesFMForecaster):
