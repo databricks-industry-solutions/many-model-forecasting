@@ -702,7 +702,9 @@ class TestDataQualityChecksIntegration:
         # Create good quality data
         sample_data = pd.DataFrame({
             'group_id': ['A', 'A', 'A', 'A', 'A', 'A', 'B', 'B', 'B', 'B', 'B', 'B'],
-            'date_col': pd.date_range('2023-01-01', periods=12, freq='D'),
+            # Both series cover the same dates: groups are reindexed to the global
+            # max date, so series ending earlier would have missing entries.
+            'date_col': list(pd.date_range('2023-01-01', periods=6, freq='D')) * 2,
             'target': [10, 20, 30, 40, 50, 60, 15, 25, 35, 45, 55, 65]
         })
         
@@ -742,7 +744,12 @@ class TestDataQualityChecksIntegration:
         # Create mixed quality data - Group A good, Group B mostly negative, Group C insufficient data
         sample_data = pd.DataFrame({
             'group_id': ['A', 'A', 'A', 'A', 'A', 'A', 'B', 'B', 'B', 'B', 'C', 'C'],
-            'date_col': pd.date_range('2023-01-01', periods=12, freq='D'),
+            # All series end on the same date (the global max date used for reindexing)
+            'date_col': (
+                list(pd.date_range(end='2023-01-06', periods=6, freq='D'))
+                + list(pd.date_range(end='2023-01-06', periods=4, freq='D'))
+                + list(pd.date_range(end='2023-01-06', periods=2, freq='D'))
+            ),
             'target': [10, 20, 30, 40, 50, 60, -15, -25, -35, -45, 1, 2]  # Group A good, Group B all negative, Group C insufficient
         })
         
@@ -770,7 +777,7 @@ class TestDataQualityChecksIntegration:
         clean_df, removed_groups = checker.run()
         
         assert clean_df == mock_result_df
-        assert len(removed_groups) > 0  # Some groups should be removed
+        assert removed_groups == ['B', 'C']  # A passes; B and C lack positive training points
         
         metrics = checker.get_quality_metrics()
         assert metrics.total_groups == 3
