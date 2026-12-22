@@ -283,19 +283,26 @@ class TestArrowDataQualityChecks:
         with pytest.raises(EmptyDatasetError):
             checker.run()
 
-    def test_null_group_ids_are_dropped(self, spark_session):
-        # Arrow-only: the pandas version lists a null group id as removed, while
-        # the Arrow version drops those rows before grouping.
+    @pytest.mark.parametrize("with_removed_group", [False, True], ids=["none_removed", "one_removed"])
+    def test_null_group_ids_are_dropped(self, spark_session, with_removed_group):
+        # Both versions drop rows with a null group id and never report None in
+        # `removed`: Forecaster filters scoring data with ~isin(removed), which
+        # drops every row when None is in the list.
         nulls = make_series("A").assign(unique_id=None)
-        pdf = pd.concat([make_series("A"), make_series("B"), nulls])
-        sdf = spark_session.createDataFrame(pdf, "unique_id string, ds timestamp, y double")
-        checker = ArrowDataQualityChecks(sdf, make_conf(), spark_session)
-        clean_df, removed = checker.run()
-        rows = to_sorted_pandas(clean_df, list(pdf.columns))
-        assert removed == []
+        parts = [make_series("A"), make_series("B"), nulls]
+        if with_removed_group:
+            parts.append(make_series("C", periods=6))
+        pdf = pd.concat(parts)
+        with patch("mmf_sa.data_quality_checks_arrow._logger") as arrow_logger, patch(
+            "mmf_sa.data_quality_checks._logger"
+        ) as base_logger:
+            arrow, rows, removed = assert_same_as_pandas(spark_session, pdf, make_conf())
+        assert removed == (["C"] if with_removed_group else [])
         assert set(rows["unique_id"]) == {"A", "B"}
         assert len(rows) == 40
-        assert checker.metrics.total_groups == 2
+        assert arrow.metrics.total_groups == (3 if with_removed_group else 2)
+        arrow_logger.warning.assert_any_call("Dropping 20 records with a null unique_id")
+        base_logger.warning.assert_any_call("Dropping 20 records with a null unique_id")
 
     def test_verbose_run_matches_and_logs(self, spark_session):
         pdf = pd.concat([make_series("A"), make_series("B"), make_series("C", periods=6)])

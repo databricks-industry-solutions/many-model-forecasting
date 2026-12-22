@@ -279,12 +279,20 @@ class ArrowDataQualityChecks(DataQualityChecks):
 
         if verbose:
             _logger.info("Running optional data quality checks...")
-        # pandas groupby drops null keys as well
-        df = df.filter(F.col(group_col).isNotNull())
-
-        # Global max date; casting to string uses the session time zone, which
-        # is how the UDF sees timestamps after local_timestamp().
-        max_date = df.agg(F.max(date_col).cast("string")).first()[0]
+        # Rows without a group id belong to no series: they are dropped and not
+        # reported in `removed` (a None there would make callers' `~isin(removed)`
+        # filters drop every row). Same as DataQualityChecks.
+        has_group = F.col(group_col).isNotNull()
+        # Global max date (casting to string uses the session time zone, which is
+        # how the UDF sees timestamps after local_timestamp()) and null-group count
+        # in one pass.
+        max_date, null_records = df.agg(
+            F.max(F.when(has_group, F.col(date_col))).cast("string"),
+            F.count_if(~has_group),
+        ).first()
+        if null_records:
+            _logger.warning(f"Dropping {null_records} records with a null {group_col}")
+        df = df.filter(has_group)
         if max_date is None:
             self._raise_empty()
 
