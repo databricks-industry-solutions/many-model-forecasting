@@ -120,6 +120,7 @@ models:
       target_transforms: ["differences_1"]
       lag_transforms:
         1: ["rolling_mean_24"]
+        # 24: ["rolling_mean_24"]  # Optional: 24-hour average ending at the same hour yesterday.
 
   MLForecastAutoLGBM:
     season_length: 24

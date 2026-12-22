@@ -120,6 +120,7 @@ models:
       target_transforms: ["differences_1"]
       lag_transforms:
         1: ["rolling_mean_4", "rolling_mean_13"]
+        # 4: ["rolling_mean_13"]  # Optional: 13-week average ending four weeks ago.
 
   MLForecastAutoLGBM:
     season_length: 52
