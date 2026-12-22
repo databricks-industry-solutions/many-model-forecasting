@@ -492,6 +492,15 @@ class DataQualityChecks:
             self.metrics.removed_groups = 0
             self.metrics.removal_reasons = {}
             
+            # Rows without a group id belong to no series: groupby would drop them
+            # anyway, and they are not reported in `removed` (a None there would make
+            # callers' `~isin(removed)` filters drop every row).
+            null_groups = self.df[self.conf["group_id"]].isna()
+            if null_groups.any():
+                _logger.warning(f"Dropping {int(null_groups.sum())} records with a null {self.conf['group_id']}")
+                self.df = self.df[~null_groups]
+                initial_groups = set(self.df[self.conf["group_id"]].unique())
+
             # Create partial function for group checks
             max_date = self.df[self.conf["date_col"]].max()
 
