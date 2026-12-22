@@ -22,5 +22,10 @@ Read these files to learn the patterns before starting any forecasting task:
 - `databricks-skills/many-model-forecasting/mmf_prep_notebook_template.ipynb` — data prep reproducibility notebook (generated after Skill 1)
 - `databricks-skills/many-model-forecasting/mmf_post_process_notebook_template.ipynb` — post-processing reproducibility notebook (generated after Skill 5)
 - `databricks-skills/many-model-forecasting/mmf_reconciliation_notebook_template.ipynb` — hierarchical reconciliation notebook (Skill 6)
+- `databricks-skills/many-model-forecasting/7-plug-custom-model.md` — plug in a custom model without forking mmf_sa (optional)
+- `databricks-skills/many-model-forecasting/mmf_custom_model_notebook_template.ipynb` — custom model run notebook (Skill 7)
+- `databricks-skills/many-model-forecasting/mmf_custom_model_pipeline_template.py` — custom model adapter template (Skill 7)
+- `databricks-skills/many-model-forecasting/mmf_custom_model_conf_template.yaml` — custom model registry entry template (Skill 7)
+- `databricks-skills/many-model-forecasting/mmf_custom_model_tests_template.py` — custom model contract tests template (Skill 7)
 
 <!-- mmf-dev-kit:skills -->
