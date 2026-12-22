@@ -32,7 +32,7 @@ foundationforecast = [
     "torch==2.11.0",
     "torchvision==0.26.0",
     "torchaudio==2.11.0",
-    "transformers==5.12.1",
+    "transformers==5.25.0",
     "huggingface-hub==1.33.0",
     "granite-tsfm==0.3.10",
     "timecopilot-chronos-forecasting==0.2.2",
