@@ -11,6 +11,7 @@ import pandas as pd
 import numpy as np
 import cloudpickle
 import mlflow
+import pyspark
 from mlflow.tracking import MlflowClient
 from omegaconf import OmegaConf
 from omegaconf.basecontainer import BaseContainer
@@ -31,6 +32,7 @@ from pyspark.sql.functions import lit, col, posexplode, to_date, countDistinct
 from mmf_sa.models.abstract_model import ForecastingRegressor, collect_sorted, warn_once
 from mmf_sa.models import ModelRegistry
 from mmf_sa.data_quality_checks import DataQualityChecks
+from mmf_sa.data_quality_checks_arrow import ArrowDataQualityChecks
 from mmf_sa.intervals.config import interval_levels, requested_quantiles, resolve_prediction_intervals_conf
 from mmf_sa.intervals.quantiles import quantile_columns, quantile_maps
 from mmf_sa.intervals.scoring import QUANTILE_MAP_TYPE, QUANTILES_FIELD, add_interval_columns
@@ -48,6 +50,12 @@ from mmf_sa.exceptions import (
 _logger = logging.getLogger(__name__)
 os.environ['NIXTLA_ID_AS_COL'] = '1'
 mlflow.set_registry_uri("databricks-uc")
+
+# ArrowDataQualityChecks runs the checks distributed with applyInArrow, which needs Spark 4.0+;
+# older runtimes fall back to the pandas implementation, which runs on the driver.
+_DataQualityChecks = (
+    ArrowDataQualityChecks if int(pyspark.__version__.split(".")[0]) >= 4 else DataQualityChecks
+)
 
 
 def ensure_workspace_parent_dir(path: str) -> None:
@@ -185,7 +193,7 @@ class Forecaster:
             removed (List[str]): A list of strings specifying the removed groups.
         """
         src_df = self.resolve_source("train_data")
-        src_df, removed = DataQualityChecks(src_df, self.conf, self.spark).run()
+        src_df, removed = _DataQualityChecks(src_df, self.conf, self.spark).run()
 
         # This block runs when preparing data for scoring
         if (mode == "scoring") and self.has_separate_scoring_data():
@@ -231,7 +239,7 @@ class Forecaster:
         """
         print("Run quality checks")
         src_df = self.resolve_source("train_data")
-        clean_df, removed = DataQualityChecks(src_df, self.conf, self.spark).run(verbose=True)
+        clean_df, removed = _DataQualityChecks(src_df, self.conf, self.spark).run(verbose=True)
         print("Finished quality checks")
         print("Starting evaluate_score")
         failed_models = set()
@@ -340,7 +348,7 @@ class Forecaster:
         """
         with mlflow.start_run(experiment_id=self.experiment_id):
             src_df = self.resolve_source("train_data")
-            src_df, removed = DataQualityChecks(src_df, self.conf, self.spark).run()
+            src_df, removed = _DataQualityChecks(src_df, self.conf, self.spark).run()
 
             # Specifying the output schema for Pandas UDF
             output_schema = StructType(
@@ -679,7 +687,7 @@ class Forecaster:
             model_conf (dict): A dictionary specifying the model configuration.
         """
         src_df = self.resolve_source("train_data")
-        src_df, removed = DataQualityChecks(src_df, self.conf, self.spark).run()
+        src_df, removed = _DataQualityChecks(src_df, self.conf, self.spark).run()
         # Check if external regressors are provided and if the framework is statsforecast.
         # External regressors are supported only with statsforecast models.
         if self.has_separate_scoring_data() and (model_conf["framework"] == "StatsForecast"):
