@@ -120,6 +120,7 @@ models:
       target_transforms: ["differences_1"]
       lag_transforms:
         1: ["rolling_mean_3", "rolling_mean_12"]
+        # 12: ["rolling_mean_3"]  # Optional: 3-month average ending in the same month last year.
 
   MLForecastAutoLGBM:
     season_length: 12
