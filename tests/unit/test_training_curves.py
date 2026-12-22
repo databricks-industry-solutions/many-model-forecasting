@@ -1,12 +1,14 @@
 """Unit tests for the loss curves of global models (log_training_curves).
 
 Tests cover:
+- run_forecast keeps the configuration's log_training_curves unless the argument is given
 - Global evaluation: with log_training_curves (the default), models that support it record their curves, the
   backtest model with the backtest region as validation data, and the curves are logged to the run, linked to the
   logged models; without it, or for models without support, models are fit as before and nothing is logged
 - A failure to log the curves does not fail the evaluation
 - MLForecastLGBM, MLForecastAutoLGBM and the plain NeuralForecast models record a training curve, and a validation
-  curve when given validation data, without changing the trained model
+  curve when given validation data, without changing the trained model; MLForecastAutoLGBM with the run metric or the
+  loss key as its tuning loss
 - The LightGBM validation curve is LightGBM's own loss on the validation data, and needs the l2 metric
 - NeuralForecast only validates when every series has all the validation dates
 - The curves stay finite with a series of zeros only (intermittent data)
@@ -38,6 +40,30 @@ def _forecaster(log_training_curves=None):
         conf["log_training_curves"] = log_training_curves
     return Forecaster(conf=OmegaConf.create(conf), data_conf={}, spark=None, experiment_id="e", run_id="r1")
 
+
+
+class _CapturingForecaster:
+    captured = None
+
+    def __init__(self, conf, data_conf, spark, run_id):
+        type(self).captured = conf
+
+    def evaluate_score(self, evaluate, score):
+        return "run"
+
+
+@pytest.mark.parametrize("conf,kwargs,expected", [
+    (None, {}, True),                                                            # neither: Forecaster's default
+    ({"log_training_curves": False}, {}, False),                                 # the conf's value is kept
+    ({"log_training_curves": False}, {"log_training_curves": True}, True),       # the argument overrides it
+    (None, {"log_training_curves": False}, False),
+])
+def test_run_forecast_log_training_curves_keeps_the_conf_value(monkeypatch, conf, kwargs, expected):
+    import mmf_sa
+    monkeypatch.setattr(mmf_sa, "Forecaster", _CapturingForecaster)
+    mmf_sa.run_forecast(spark=None, train_data="catalog.schema.train", group_id="uid", date_col="ds", target="y",
+                        freq="D", prediction_length=7, backtest_length=14, stride=7, conf=conf, **kwargs)
+    assert bool(_CapturingForecaster.captured.get("log_training_curves", True)) is expected
 
 class _FakeModel:
     """A global model recording its fit calls; with curve support, it records one curve point per curve."""
@@ -160,9 +186,9 @@ def _split(df):
     return df[df["ds"] <= cutoff], df[df["ds"] > cutoff]
 
 
-def _model(name, **model_conf):
+def _model(name, metric="smape", **model_conf):
     conf = OmegaConf.create({"date_col": "ds", "target": "y", "group_id": "unique_id", "freq": "D",
-                             "prediction_length": H, "backtest_length": VAL_DAYS, "stride": H, "metric": "smape",
+                             "prediction_length": H, "backtest_length": VAL_DAYS, "stride": H, "metric": metric,
                              "accelerator": "cpu", "active_models": [name], "models": {name: model_conf}})
     return ModelRegistry(conf).get_model(name)
 
@@ -233,11 +259,14 @@ AUTO_LGBM_CONF = {"num_samples": 3,
                   "model_hp_space": {"n_estimators": [5, 15], "num_leaves": [4, 8], "min_child_samples": [5, 10]}}
 
 
-def test_auto_lgbm_records_the_curves_of_the_best_model_without_changing_it():
+# The tuning loss is the run metric unless the model's loss key sets it.
+@pytest.mark.parametrize("metric,loss", [("smape", None), ("mape", None), ("smape", "mae")])
+def test_auto_lgbm_records_the_curves_of_the_best_model_without_changing_it(metric, loss):
     train, val = _split(_series())
-    plain = _model("MLForecastAutoLGBM", **AUTO_LGBM_CONF)
+    conf = {**AUTO_LGBM_CONF, **({"loss": loss} if loss else {})}
+    plain = _model("MLForecastAutoLGBM", metric=metric, **conf)
     plain.fit(train)
-    with_curves = _model("MLForecastAutoLGBM", **AUTO_LGBM_CONF)
+    with_curves = _model("MLForecastAutoLGBM", metric=metric, **conf)
     with_curves.fit(train, record_curves=True, val_df=val)
 
     curves = with_curves.training_curves
