@@ -278,6 +278,12 @@ num_windows = (backtest_length - prediction_length) / stride + 1
 
 For example, with `backtest_length=24`, `prediction_length=12`, and `stride=1`, the framework produces **12** backtest windows.
 
+At sub-hourly frequencies the three parameters are still in steps: at `freq="15min"`, `prediction_length=96` is one day,
+`backtest_length=672` a week and `stride=96` one window per day, i.e. (672 - 96) / 96 + 1 = **7** windows. Local models
+are refitted at every window, so keep the number of windows moderate: a `stride` of 1 at 1min gives one fit per
+minute of the backtest period. `evaluation_output` stores each local model fitted per series and window
+(`model_pickle`), and these grow with the length of the history.
+
 An optional `train_predict_ratio` parameter (default 1) sets the minimum ratio of training data points to `prediction_length`. During data quality checks, any time series with fewer training points than `train_predict_ratio × prediction_length` is excluded.
 
 ### Backtesting by Model Type
@@ -444,7 +450,8 @@ scoring            corrections applied to the forecasts of scoring_output (their
 
 Every score is divided by a per-series scale sigma_i, computed from the history before the series' first backtest
 window (missing or non-finite target values count as 0): the in-sample mean absolute error of the seasonal-naive
-forecast (season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data), smoothly floored at 3% of the series'
+forecast (season 24, 7, 52 or 12 for hourly, daily, weekly or monthly data; the default season of a sub-hourly
+frequency, 96 at 15min, 288 at 5min and 60 at 1min), smoothly floored at 3% of the series'
 level, sigma_i = sqrt(MAE^2 + (0.03 x mean |y|)^2) (`coverage.scale_floor`). The floor changes a scale by less than
 0.5% where the MAE is above 30% of the level, as for nearly every series of intermittent or volatile data, and more
 for series whose MAE is a few percent of their level (M4 monthly, Electricity); a near-constant history no longer
@@ -621,7 +628,7 @@ run_reconciliation_multilevel(
     ],
     hierarchy_table="cat.sch.membership",   # columns: unique_id, level_name, parent_unique_id
     reconciliation_output="cat.sch.reconciliation_output",
-    freq="D",                               # H | D | W | M
+    freq="D",                               # H | D | W | M, or sub-hourly <n>min (e.g. 15min)
     method="MinTrace",                      # see methods below
     mintrace_method="mint_shrink",          # MinTrace sub-method
     middle_level=None,                      # required only when method="MiddleOut"
@@ -667,7 +674,9 @@ Spark is used for:
 
 ### Configuration Files
 
-1. **`forecasting_conf_<frequency>.yaml`**: Base configuration with default settings
+1. **`forecasting_conf_<frequency>.yaml`**: Base configuration with default settings (`hourly`, `daily`, `weekly`,
+   `monthly`; `subhourly` for every `<n>min` frequency, filled in from `mmf_sa/frequency.py`, the single source of
+   truth for the frequency codes, their pandas aliases, offsets and default seasonalities)
 2. **`models/models_conf.yaml`**: Model definitions and specifications
 3. **User Configuration**: Custom overrides and specific settings
 

@@ -7,6 +7,8 @@ from typing import Dict, List, Optional
 import pandas as pd
 from pyspark.sql import SparkSession
 
+from mmf_sa import frequency as _frequency
+
 try:
     import polars as pl
     _POLARS_AVAILABLE = True
@@ -25,8 +27,13 @@ logger = logging.getLogger(__name__)
 SUPPORTED_METHODS = {"BottomUp", "TopDown", "MiddleOut", "MinTrace", "ERM"}
 SUPPORTED_MINTRACE_METHODS = {"mint_shrink", "mint_cov", "wls_var", "wls_struct"}
 
-# Maps MMF freq codes to pandas offset aliases (used in monthly ds reconstruction)
-_MMF_FREQ_TO_PANDAS = {"H": "h", "D": "D", "W": "W", "M": "MS"}
+
+def _parse_freq(freq: str):
+    """The mmf_sa.frequency.Frequency of an MMF code (H | D | W | M | <n>min); ValueError when it is not supported."""
+    frequency = _frequency.try_parse(freq)
+    if frequency is None:
+        raise ValueError(f"Unsupported freq '{freq}'. Supported: {_frequency.supported_description()}")
+    return frequency
 
 
 def _spark_to_polars(spark: SparkSession, table_name: str) -> pl.DataFrame:
@@ -75,7 +82,14 @@ def _add_ds_from_window_start(df: pl.DataFrame, freq: str) -> pl.DataFrame:
     df = df.with_columns(
         pl.col("backtest_window_start_date").cast(pl.Datetime("us")).alias("backtest_window_start_date")
     )
-    if freq == "H":
+    frequency = _parse_freq(freq)
+    freq = frequency.code
+    if frequency.is_subhourly:
+        return df.with_columns(
+            (pl.col("backtest_window_start_date")
+             + pl.duration(minutes=pl.col("_step") * frequency.minutes)).alias("ds")
+        )
+    elif freq == "H":
         return df.with_columns(
             (pl.col("backtest_window_start_date") + pl.duration(hours=pl.col("_step"))).alias("ds")
         )
@@ -93,8 +107,6 @@ def _add_ds_from_window_start(df: pl.DataFrame, freq: str) -> pl.DataFrame:
                 pl.concat_str(pl.col("_step").cast(pl.String), pl.lit("mo"))
             ).alias("ds")
         )
-    else:
-        raise ValueError(f"Unsupported freq '{freq}'. Supported: {sorted(_MMF_FREQ_TO_PANDAS.keys())}")
 
 
 def build_residual_Y_df_from_evaluation(
@@ -111,7 +123,7 @@ def build_residual_Y_df_from_evaluation(
             actual (List[Float64]), model
         best_models_frame: Polars frame with at least (unique_id, model) columns,
             or None to use all residuals without filtering by model.
-        freq: MMF frequency code — H | D | W | M
+        freq: MMF frequency code — H | D | W | M, or a sub-hourly <n>min such as 15min
         model_col: column name to assign to the forecast values in the output
 
     Returns:
@@ -119,8 +131,7 @@ def build_residual_Y_df_from_evaluation(
         where y = backtest actual and {model_col} = backtest forecast.
         Residual = y − {model_col}.
     """
-    if freq not in _MMF_FREQ_TO_PANDAS:
-        raise ValueError(f"Unsupported freq '{freq}'. Supported: {sorted(_MMF_FREQ_TO_PANDAS.keys())}")
+    freq = _parse_freq(freq).code
 
     # Filter by best model only when the forecast table carries a model column
     has_model = (
@@ -560,7 +571,7 @@ def run_reconciliation_multilevel(
         hierarchy_table: fully-qualified Delta table with columns:
             unique_id (string), level_name (string), parent_unique_id (string, nullable)
         reconciliation_output: fully-qualified Delta table to write reconciled forecasts
-        freq: MMF frequency code — H | D | W | M
+        freq: MMF frequency code — H | D | W | M, or a sub-hourly <n>min such as 15min
         date_col: date column name in best_models tables (default: ds)
         target: target column name in best_models tables (default: y)
         method: reconciliation method — BottomUp | TopDown | MiddleOut | MinTrace | ERM

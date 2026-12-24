@@ -42,7 +42,7 @@ The profiling involves STL decomposition, ADF tests, and spectral analysis per s
 | `schema` | Ask user | Schema name |
 | `use_case` | From Skill 1 | Use case name (prefixes all assets) |
 | `train_table` | `{use_case}_train_data` | Training table created by Skill 1 |
-| `freq` | Auto-detected from data | Time series frequency (`H`, `D`, `W`, `M`) |
+| `freq` | Auto-detected from data | Time series frequency (`H`, `D`, `W`, `M`, or sub-hourly `1min`, `2min`, `3min`, `4min`, `5min`, `6min`, `10min`, `12min`, `15min`, `20min`, `30min`) |
 | `prediction_length` | Ask user | Forecast horizon (needed for classification thresholds) |
 | `forecast_problem_brief` | From Skill 1, or capture at Step 2 | Short problem statement: what `y` means, business use, horizon intent, series shape, exogenous vs many univariate (see Skill 1 Step 0b) |
 

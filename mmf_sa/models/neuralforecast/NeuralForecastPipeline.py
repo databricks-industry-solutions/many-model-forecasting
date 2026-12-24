@@ -410,6 +410,16 @@ class NeuralFcForecaster(ForecastingRegressor):
         return self.series_metrics(pred_df, val_df, curr_date, long_format=True)
 
 
+def model_input_size(params) -> int:
+    """
+    Input window of the models that set input_size_factor: input_size (in steps) when the conf sets it, as the
+    sub-hourly conf does, and input_size_factor * prediction_length otherwise.
+    """
+    if params.get("input_size") is not None:
+        return int(params.input_size)
+    return int(params.input_size_factor * params.prediction_length)
+
+
 def get_loss_function(loss):
     if loss == "smape":
         return SMAPE()
@@ -440,7 +450,7 @@ class NeuralFcRNN(NeuralFcForecaster):
             models=[
                 RNN(
                     h=self.params.prediction_length,
-                    input_size=self.params.input_size_factor*self.params.prediction_length,
+                    input_size=model_input_size(self.params),
                     loss=self.loss,
                     max_steps=self.params.max_steps,
                     scaler_type='robust',
@@ -477,7 +487,7 @@ class NeuralFcLSTM(NeuralFcForecaster):
             models=[
                 LSTM(
                     h=self.params.prediction_length,
-                    input_size=self.params.input_size_factor*self.params.prediction_length,
+                    input_size=model_input_size(self.params),
                     loss=self.loss,
                     max_steps=self.params.max_steps,
                     scaler_type='robust',
@@ -513,7 +523,7 @@ class NeuralFcNBEATSx(NeuralFcForecaster):
             models=[
                 NBEATSx(
                     h=self.params.prediction_length,
-                    input_size=self.params.input_size_factor*self.params.prediction_length,
+                    input_size=model_input_size(self.params),
                     loss=self.loss,
                     max_steps=self.params.max_steps,
                     scaler_type='robust',
@@ -547,7 +557,7 @@ class NeuralFcNHITS(NeuralFcForecaster):
             models=[
                 NHITS(
                     h=self.params.prediction_length,
-                    input_size=self.params.input_size_factor*self.params.prediction_length,
+                    input_size=model_input_size(self.params),
                     loss=self.loss,
                     max_steps=self.params.max_steps,
                     scaler_type='robust',
@@ -597,9 +607,7 @@ class NeuralFcAutoRNN(NeuralFcForecaster):
             ),
         }
 
-        input_size = int(
-            self.params.input_size_factor * self.params.prediction_length
-        )
+        input_size = model_input_size(self.params)
 
         def config(trial):
             return dict(
@@ -657,9 +665,7 @@ class NeuralFcAutoLSTM(NeuralFcForecaster):
             ),
         }
 
-        input_size = int(
-            self.params.input_size_factor * self.params.prediction_length
-        )
+        input_size = model_input_size(self.params)
 
         def config(trial):
             return dict(

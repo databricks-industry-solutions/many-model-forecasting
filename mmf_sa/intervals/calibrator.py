@@ -31,6 +31,7 @@ from mmf_sa.intervals.config import interval_levels, level_quantiles
 from mmf_sa.intervals.conformal import wis_weights
 from mmf_sa.intervals.scoring import interval_column, interval_columns, quantiles_column
 from mmf_sa.intervals.features import FEATURE_PERIODS, SEASON_LENGTH, group_columns, uses_abc_xyz
+from mmf_sa.frequency import supported_description as supported_frequencies, try_parse as try_parse_frequency
 from mmf_sa.intervals.quantiles import quantile_key
 
 _logger = logging.getLogger(__name__)
@@ -672,8 +673,9 @@ def calibrate_intervals(
         train_data: The training data of run_forecast (table name or DataFrame), for each series' scale.
         evaluation_output (str): The evaluation_output table of run_forecast (backtest rows).
         scoring_output (str): The scoring_output table of run_forecast (forecasts).
-        freq (str): The frequency of the data, H, D, W or M, as in run_forecast. Required: it sets the season length
-            of the seasonal-naive scale of each series (24, 7, 52 or 12) and the length of its history.
+        freq (str): The frequency of the data, H, D, W, M or a sub-hourly <n>min such as 15min, as in run_forecast.
+            Required: it sets the season length of the seasonal-naive scale of each series (24, 7, 52 or 12; 96 at
+            15min, 288 at 5min, 60 at 1min) and the length of its history.
         group_id, date_col, target (str): As in run_forecast.
         output_prefix (str): Prefix of the output tables. Default: evaluation_output without its
             "_evaluation_output" suffix, e.g. "cat.sch.uc" for "cat.sch.uc_evaluation_output".
@@ -708,8 +710,10 @@ def calibrate_intervals(
             scaled_ae and WIS per series and backtest window;
         <output_prefix>_scoring_output_intervals: the calibrated interval columns of each forecast.
     """
-    if freq not in SEASON_LENGTH:
-        raise ConfigurationError(f"calibrate_intervals: freq must be one of {', '.join(SEASON_LENGTH)}, got {freq!r}")
+    frequency = try_parse_frequency(freq)
+    if frequency is None:
+        raise ConfigurationError(f"calibrate_intervals: freq must be one of {supported_frequencies()}, got {freq!r}")
+    freq = frequency.code
     block = dict(settings or {})
     conf = OmegaConf.create({
         "evaluation_output": evaluation_output, "scoring_output": scoring_output,
