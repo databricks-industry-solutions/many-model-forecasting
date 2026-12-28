@@ -419,13 +419,16 @@ def test_null_covariates_after_the_horizon_are_ignored():
     assert FakeFFModel.instances[-1].calls[-1]["X_df"]["promo"].notna().all()
 
 
-def test_string_categoricals_reach_chronos_2_unchanged():
-    model = make_model("FFChronos2", dynamic_future_categorical=["event"])
+@pytest.mark.parametrize("name", sorted(STRING_CATEGORICAL_MODELS))
+def test_string_categoricals_reach_chronos_unchanged(name):
+    model = make_model(name, dynamic_future_categorical=["event"])
     df = make_cov_df(DAILY).assign(event=lambda d: np.where(d.promo % 10 == 1, "sale", "none"))
-    model.predict(*split_at(df, CUTOFF))
+    hist, future = split_at(df, CUTOFF)
+    model.predict(hist, future)
     call = FakeFFModel.instances[-1].calls[-1]
-    assert set(call["X_df"]["event"]) <= {"sale", "none"}
-    assert set(call["df"]["event"]) == {"sale", "none"}
+    for actual, expected in ((call["df"], hist), (call["X_df"], future)):
+        keys = ["unique_id", "ds"]
+        assert actual.sort_values(keys)["event"].tolist() == expected.sort_values(keys)["event"].tolist()
 
 
 @pytest.mark.parametrize("name", sorted(COVARIATE_MODELS - STRING_CATEGORICAL_MODELS))

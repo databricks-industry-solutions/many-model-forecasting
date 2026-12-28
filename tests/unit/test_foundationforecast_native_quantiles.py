@@ -20,6 +20,7 @@ from mmf_sa.intervals.quantiles import QUANTILE_COLUMN_PREFIX
 from mmf_sa.models.foundationforecast import FoundationForecastPipeline as ffp
 
 from .test_foundationforecast_pipeline import (  # noqa: F401 (fixtures and helpers shared with the FF tests)
+    EXPECTED_REPOS,
     FakeFFModel,
     H,
     fake_foundationforecast,
@@ -203,6 +204,20 @@ def test_chronos3_returns_a_99_band_that_chronos2_leaves_out(quantile_library, c
     assert columns["FFChronos2"] == [f"{QUANTILE_COLUMN_PREFIX}0.5"]
     messages = [r.message for r in caplog.records if "native range" in r.message]
     assert len(messages) == 1 and "FFChronos2" in messages[0]
+
+
+@pytest.mark.parametrize("name", [n for n in EXPECTED_REPOS if n.startswith("FFChronos3")])
+def test_chronos3_native_range_includes_endpoints_and_omits_outliers(name, quantile_library, caplog):
+    quantile_library()
+    model = make_model(name)
+    expected = [0.001, 0.005, 0.5, 0.995, 0.999]
+    model.params["native_quantiles"] = [0.0005, *expected, 0.9995]
+    with caplog.at_level(logging.WARNING, logger=ffp.__name__):
+        result, _ = model.predict(make_df(DATES))
+    assert FakeFFModel.instances[-1].calls[-1]["quantiles"] == expected
+    assert quantile_columns(result) == sorted(f"{QUANTILE_COLUMN_PREFIX}{q}" for q in expected)
+    messages = [r.message for r in caplog.records if "native range" in r.message]
+    assert len(messages) == 1 and name in messages[0]
 
 
 def test_levels_inside_the_native_range_do_not_warn(quantile_library, caplog):
