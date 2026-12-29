@@ -6,7 +6,8 @@ Tests cover:
 - calculate_metrics' 8th element: each series' quantile map, None without native quantiles
 - Adapters that cannot return quantiles, and library output that lacks some levels
 - Levels with more than 3 decimals, which foundationforecast rejects, are requested rounded outward
-- Levels outside the native range are left out (NULL intervals), not clamped
+- Levels outside the native range are left out (NULL intervals), not clamped; Chronos-3's range is wider than
+  Chronos-2's
 - Warnings: levels outside the native range, unsupported adapters, missing levels, few sample paths; each logged once
 """
 import logging
@@ -19,6 +20,7 @@ from mmf_sa.intervals.quantiles import QUANTILE_COLUMN_PREFIX
 from mmf_sa.models.foundationforecast import FoundationForecastPipeline as ffp
 
 from .test_foundationforecast_pipeline import (  # noqa: F401 (fixtures and helpers shared with the FF tests)
+    EXPECTED_REPOS,
     FakeFFModel,
     H,
     fake_foundationforecast,
@@ -185,6 +187,37 @@ def test_levels_outside_the_native_range_are_left_out_with_one_warning(quantile_
     assert "FFTimesFM_2_5_200m" in messages[0] and "[0.1, 0.9]" in messages[0] and "NULL" in messages[0]
     assert all(0.1 <= float(c[len(QUANTILE_COLUMN_PREFIX):]) <= 0.9 for c in quantile_columns(forecast_df))
     assert f"{QUANTILE_COLUMN_PREFIX}0.5" in forecast_df.columns
+
+
+def test_chronos3_returns_a_99_band_that_chronos2_leaves_out(quantile_library, caplog):
+    """Chronos-3 is trained on 0.001 to 0.999 and Chronos-2 on 0.01 to 0.99, so only Chronos-3 has 0.005 and 0.995."""
+    quantile_library()
+    df = make_df(DATES)
+    levels = [0.005, 0.5, 0.995]
+    columns = {}
+    with caplog.at_level(logging.WARNING, logger=ffp.__name__):
+        for name in ("FFChronos3Small", "FFChronos2"):
+            model = make_model(name)
+            model.params["native_quantiles"] = levels
+            columns[name] = quantile_columns(model.predict(df)[0])
+    assert columns["FFChronos3Small"] == sorted(f"{QUANTILE_COLUMN_PREFIX}{q}" for q in levels)
+    assert columns["FFChronos2"] == [f"{QUANTILE_COLUMN_PREFIX}0.5"]
+    messages = [r.message for r in caplog.records if "native range" in r.message]
+    assert len(messages) == 1 and "FFChronos2" in messages[0]
+
+
+@pytest.mark.parametrize("name", [n for n in EXPECTED_REPOS if n.startswith("FFChronos3")])
+def test_chronos3_native_range_includes_endpoints_and_omits_outliers(name, quantile_library, caplog):
+    quantile_library()
+    model = make_model(name)
+    expected = [0.001, 0.005, 0.5, 0.995, 0.999]
+    model.params["native_quantiles"] = [0.0005, *expected, 0.9995]
+    with caplog.at_level(logging.WARNING, logger=ffp.__name__):
+        result, _ = model.predict(make_df(DATES))
+    assert FakeFFModel.instances[-1].calls[-1]["quantiles"] == expected
+    assert quantile_columns(result) == sorted(f"{QUANTILE_COLUMN_PREFIX}{q}" for q in expected)
+    messages = [r.message for r in caplog.records if "native range" in r.message]
+    assert len(messages) == 1 and name in messages[0]
 
 
 def test_levels_inside_the_native_range_do_not_warn(quantile_library, caplog):

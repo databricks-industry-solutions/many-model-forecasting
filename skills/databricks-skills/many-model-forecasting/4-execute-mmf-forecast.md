@@ -89,7 +89,7 @@ Use these exact names in the `active_models` parameter:
 
 **Foundation models (GPU single-node):** `ChronosBoltTiny`, `ChronosBoltMini`, `ChronosBoltSmall`, `ChronosBoltBase`, `Chronos2`, `Chronos2Small`, `Chronos2Synth`, `TimesFM_2_5_200m`
 
-**Foundationforecast models (GPU single-node, one GPU):** `FFChronos2`, `FFChronos2Small`, `FFTimesFM_2_5_200m`, `FFTimesFM_3_0`, `FFTiRex2`, `FFToto`, `FFToto2_22m`, `FFToto2_313m`, `FFToto2_1B`, `FFFlowState`, `FFPatchTSTFM_R2`, `FFPatchTSTFM_R1`, `FFTafsutBase`, `FFT0Beta`, `FFT0Gamma`, `FFTimestral_5M`, `FFTimestral_28M`, `FFTimestral_123M`, `FFTimestral_209M`. These are pretrained models run through the [foundationforecast](https://github.com/TimeCopilot/foundationforecast) package. They need a different torch build from the foundation models, so they always run in their own job. Ten of them use known-future covariates (see the [Feature type decision guide](#feature-type-decision-guide)).
+**Foundationforecast models (GPU single-node, one GPU):** `FFChronos2`, `FFChronos2Small`, `FFChronos3Tiny`, `FFChronos3Mini`, `FFChronos3Small`, `FFChronos3Base`, `FFChronos3Large`, `FFTimesFM_2_5_200m`, `FFTimesFM_3_0`, `FFTiRex2`, `FFToto`, `FFToto2_22m`, `FFToto2_313m`, `FFToto2_1B`, `FFFlowState`, `FFPatchTSTFM_R2`, `FFPatchTSTFM_R1`, `FFTafsutBase`, `FFT0Beta`, `FFT0Gamma`, `FFTimestral_5M`, `FFTimestral_28M`, `FFTimestral_123M`, `FFTimestral_209M`. These are pretrained models run through the [foundationforecast](https://github.com/TimeCopilot/foundationforecast) package. They need a different torch build from the foundation models, so they always run in their own job. Fifteen of them use known-future covariates (see the [Feature type decision guide](#feature-type-decision-guide)).
 
 ## Steps
 
@@ -448,10 +448,10 @@ Present all parameters to the user via `AskUserQuestion` for validation.
 >
 > **Strongest support: `global_ml`.** When `dynamic_future_*` regressors are configured, MLForecast LightGBM (`MLForecastLGBM`, `MLForecastAutoLGBM`) has the most thoroughly validated end-to-end coverage among MMF model classes: the eval path builds a complete per-(unique_id, future_ds) `X_df` skeleton from the `new_df`'s last dates and left-merges the future regressors; the scoring path consumes the unioned `train + scoring_data` table identically. If your project relies on known future regressors, prefer `global_ml` as the primary class (it's CPU-only, so cost is also moderate). NeuralForecast variants in `global_dl` and `Chronos*` foundation models accept `dynamic_future_*` too but with framework-specific caveats.
 >
-> **Zero-shot alternative: `foundationforecast`.** Ten `FF*` models use `dynamic_future_*` covariates without training: `FFChronos2`, `FFChronos2Small`, `FFTimesFM_3_0`, `FFTiRex2`, `FFT0Beta`, `FFT0Gamma`, `FFTimestral_5M`, `FFTimestral_28M`, `FFTimestral_123M`, `FFTimestral_209M`. Run them next to `global_ml` when known future regressors exist. Their rules are stricter than the other classes':
+> **Zero-shot alternative: `foundationforecast`.** Fifteen `FF*` models use `dynamic_future_*` covariates without training: `FFChronos2`, `FFChronos2Small`, `FFChronos3Tiny`, `FFChronos3Mini`, `FFChronos3Small`, `FFChronos3Base`, `FFChronos3Large`, `FFTimesFM_3_0`, `FFTiRex2`, `FFT0Beta`, `FFT0Gamma`, `FFTimestral_5M`, `FFTimestral_28M`, `FFTimestral_123M`, `FFTimestral_209M`. Run them next to `global_ml` when known future regressors exist. Their rules are stricter than the other classes':
 > - They use **only** `dynamic_future_*`. They ignore `static_features` and `dynamic_historical_*`. The other nine `FF*` models ignore all covariates and log a warning.
 > - Every series needs a covariate value for each of the `prediction_length` dates after its last `ds`, in the scoring table. A missing date, a duplicate date or a NULL value **raises an error** instead of dropping the series.
-> - Only `FFChronos2` and `FFChronos2Small` accept string categoricals. The other covariate models need numeric columns, so pass categorical columns to them already encoded as numbers (Skill 1 Step 6b).
+> - Only the Chronos-2 and Chronos-3 models (`FFChronos2`, `FFChronos2Small`, `FFChronos3*`) accept string categoricals. The other covariate models need numeric columns, so pass categorical columns to them already encoded as numbers (Skill 1 Step 6b).
 > - Weekly series must all fall on the same weekday.
 > - `FFTimesFM_3_0` and `FFPatchTSTFM_R1` have non-commercial licenses, and the `FFTimestral_*` checkpoints need a commercial license from Mistral above USD 20M monthly revenue. Mention this when the user selects them.
 >
@@ -724,7 +724,7 @@ run_forecast(
 - **StatsForecast (local)**: runs univariate by default. Can accept `dynamic_future_*` covariates but these require a scoring table — **avoid unless the user explicitly provides one**.
 - **NeuralForecast (global)**: benefits from **`static_features`** and **`dynamic_historical_*`** (past-only signals used during training). Can also accept `dynamic_future_*` but same caveat applies.
 - **Foundation (Chronos / TimesFM)**: benefits from **`static_features`**. Can accept `dynamic_future_*` in the current implementation but does not use `dynamic_historical_*`.
-- **Foundationforecast (`FF*`)**: ten models use **`dynamic_future_*`** only; the rest are univariate. See the foundationforecast note in the [Feature type decision guide](#feature-type-decision-guide).
+- **Foundationforecast (`FF*`)**: fifteen models use **`dynamic_future_*`** only; the rest are univariate. See the foundationforecast note in the [Feature type decision guide](#feature-type-decision-guide).
 
 **If `{use_case}_scoring_data` exists from Skill 1**, set `{scoring_table}` as routed in Step 0a and populate `dynamic_future_*` lists with the column names carried forward. The scoring table was already validated in Skill 1. See also [run_external_regressors_daily.ipynb](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/run_external_regressors_daily.ipynb) for the reference pattern.
 
@@ -1509,7 +1509,7 @@ Poll all job run statuses until completion. Report progress to the user with str
 [HH:MM:SS] {use_case}_global_ml_forecasting_{username}:   RUNNING (MLForecastLGBM, MLForecastAutoLGBM in one process)
 [HH:MM:SS] {use_case}_global_forecasting_{username}:      RUNNING (orchestrator running NeuralForecastAutoNHITS...)
 [HH:MM:SS] {use_case}_foundation_forecasting_{username}:  RUNNING (orchestrator running ChronosBoltBase...)
-[HH:MM:SS] {use_case}_foundationforecast_forecasting_{username}:  RUNNING (serverless GPU, 4/19 models done)
+[HH:MM:SS] {use_case}_foundationforecast_forecasting_{username}:  RUNNING (serverless GPU, 4/24 models done)
 [HH:MM:SS] {use_case}_local_forecasting_{username}:       SUCCEEDED (duration: 12m 34s)
 [HH:MM:SS] {use_case}_global_ml_forecasting_{username}:   SUCCEEDED (duration: 8m 12s)
 [HH:MM:SS] {use_case}_global_forecasting_{username}:      SUCCEEDED (duration: 25m 12s)
@@ -1529,7 +1529,7 @@ Poll all job run statuses until completion. Report progress to the user with str
   ```
   Report missing models as failed, and show the error from that model's `run_gpu` child run (classic) or the job's notebook output (serverless). If every model in a classic GPU job failed with the same CUDA error, rerun the job once to get a fresh cluster before changing anything else. On short series, some Auto models fail by design: `NeuralForecastAutoRNN` / `NeuralForecastAutoLSTM` with `No windows available for training` and `MLForecastAutoLGBM` with `Input data must be 2 dimensional and non empty` (seen with 60 monthly points and `backtest_length=36`); report them as unsupported for this data rather than rerunning.
 - **With calibrated intervals**, monitor the orchestrating job: each `*_forecasting` task shows the state of its forecast job's run (open the child run for details), and `calibrate_intervals` starts when all of them have succeeded. Report it as skipped, not failed, when a forecast job failed. When it finishes, its notebook output lists, per model, the method of each level and the leave-one-window-out coverage.
-- **Foundationforecast is the slowest class.** 19 models over 1,000 monthly series took 80–100 minutes on serverless GPU and 2.5–3 hours on a single-A10 classic cluster (`g5.xlarge`, `Standard_NV36ads_A10_v5`) in testing.
+- **Foundationforecast is the slowest class.** The 19 models available before the Chronos-3 models were added took, over 1,000 monthly series, 80–100 minutes on serverless GPU and 2.5–3 hours on a single-A10 classic cluster (`g5.xlarge`, `Standard_NV36ads_A10_v5`) in testing.
 
 ### Step 7: Log run metadata
 

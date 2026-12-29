@@ -30,6 +30,11 @@
 # MAGIC |-------|------------|---------|--------|
 # MAGIC | FFChronos2 | amazon/chronos-2 | Apache 2.0 | https://huggingface.co/amazon/chronos-2
 # MAGIC | FFChronos2Small | autogluon/chronos-2-small | Apache 2.0 | https://huggingface.co/autogluon/chronos-2-small
+# MAGIC | FFChronos3Tiny | amazon/chronos-3-tiny | Apache 2.0 | https://huggingface.co/amazon/chronos-3-tiny
+# MAGIC | FFChronos3Mini | amazon/chronos-3-mini | Apache 2.0 | https://huggingface.co/amazon/chronos-3-mini
+# MAGIC | FFChronos3Small | amazon/chronos-3-small | Apache 2.0 | https://huggingface.co/amazon/chronos-3-small
+# MAGIC | FFChronos3Base | amazon/chronos-3-base | Apache 2.0 | https://huggingface.co/amazon/chronos-3-base
+# MAGIC | FFChronos3Large | amazon/chronos-3-large | Apache 2.0 | https://huggingface.co/amazon/chronos-3-large
 # MAGIC | FFTimesFM_2_5_200m | google/timesfm-2.5-200m-pytorch | Apache 2.0 | https://huggingface.co/google/timesfm-2.5-200m-pytorch
 # MAGIC | FFTimesFM_3_0 | google/timesfm-3.0-pytorch | TimesFM Non-Commercial License v1.0 | https://huggingface.co/google/timesfm-3.0-pytorch
 # MAGIC | FFTiRex2 | NX-AI/TiRex-2 | Apache 2.0 | https://huggingface.co/NX-AI/TiRex-2

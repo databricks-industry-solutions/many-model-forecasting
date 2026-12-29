@@ -24,6 +24,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 EXPECTED_REPOS = {
     "FFChronos2": "amazon/chronos-2",
     "FFChronos2Small": "autogluon/chronos-2-small",
+    "FFChronos3Tiny": "amazon/chronos-3-tiny",
+    "FFChronos3Mini": "amazon/chronos-3-mini",
+    "FFChronos3Small": "amazon/chronos-3-small",
+    "FFChronos3Base": "amazon/chronos-3-base",
+    "FFChronos3Large": "amazon/chronos-3-large",
     "FFTimesFM_2_5_200m": "google/timesfm-2.5-200m-pytorch",
     "FFTimesFM_3_0": "google/timesfm-3.0-pytorch",
     "FFTiRex2": "NX-AI/TiRex-2",
@@ -310,8 +315,12 @@ def test_predict_uses_driver_path_even_with_spark():
         model._predict_distributed(pd.DataFrame(), spark=object())
 
 
-COVARIATE_MODELS = {
-    "FFChronos2", "FFChronos2Small", "FFTimesFM_3_0", "FFTiRex2", "FFT0Beta", "FFT0Gamma",
+STRING_CATEGORICAL_MODELS = {
+    "FFChronos2", "FFChronos2Small",
+    "FFChronos3Tiny", "FFChronos3Mini", "FFChronos3Small", "FFChronos3Base", "FFChronos3Large",
+}
+COVARIATE_MODELS = STRING_CATEGORICAL_MODELS | {
+    "FFTimesFM_3_0", "FFTiRex2", "FFT0Beta", "FFT0Gamma",
     "FFTimestral_5M", "FFTimestral_28M", "FFTimestral_123M", "FFTimestral_209M",
 }
 DAILY = pd.date_range("2024-01-01", periods=24, freq="D")
@@ -322,7 +331,7 @@ def test_covariate_support_matches_foundationforecast_docs():
     supported = {name for name in EXPECTED_REPOS if getattr(ffp, name).supports_future_covariates}
     assert supported == COVARIATE_MODELS
     string_ok = {name for name in EXPECTED_REPOS if getattr(ffp, name).accepts_categorical_strings}
-    assert string_ok == {"FFChronos2", "FFChronos2Small"}
+    assert string_ok == STRING_CATEGORICAL_MODELS
 
 
 @pytest.mark.parametrize("name", sorted(COVARIATE_MODELS))
@@ -410,16 +419,19 @@ def test_null_covariates_after_the_horizon_are_ignored():
     assert FakeFFModel.instances[-1].calls[-1]["X_df"]["promo"].notna().all()
 
 
-def test_string_categoricals_reach_chronos_2_unchanged():
-    model = make_model("FFChronos2", dynamic_future_categorical=["event"])
+@pytest.mark.parametrize("name", sorted(STRING_CATEGORICAL_MODELS))
+def test_string_categoricals_reach_chronos_unchanged(name):
+    model = make_model(name, dynamic_future_categorical=["event"])
     df = make_cov_df(DAILY).assign(event=lambda d: np.where(d.promo % 10 == 1, "sale", "none"))
-    model.predict(*split_at(df, CUTOFF))
+    hist, future = split_at(df, CUTOFF)
+    model.predict(hist, future)
     call = FakeFFModel.instances[-1].calls[-1]
-    assert set(call["X_df"]["event"]) <= {"sale", "none"}
-    assert set(call["df"]["event"]) == {"sale", "none"}
+    for actual, expected in ((call["df"], hist), (call["X_df"], future)):
+        keys = ["unique_id", "ds"]
+        assert actual.sort_values(keys)["event"].tolist() == expected.sort_values(keys)["event"].tolist()
 
 
-@pytest.mark.parametrize("name", sorted(COVARIATE_MODELS - {"FFChronos2", "FFChronos2Small"}))
+@pytest.mark.parametrize("name", sorted(COVARIATE_MODELS - STRING_CATEGORICAL_MODELS))
 def test_string_categoricals_must_be_encoded_for_other_models(name):
     model = make_model(name, dynamic_future_categorical=["event"])
     df = make_cov_df(DAILY).assign(event="none")

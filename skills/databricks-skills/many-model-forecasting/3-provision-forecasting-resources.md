@@ -120,6 +120,11 @@ AskUserQuestion:
    * = uses known-future covariates when Skill 1 created a scoring table):
    [ ] FFChronos2 *
    [ ] FFChronos2Small *
+   [ ] FFChronos3Tiny *
+   [ ] FFChronos3Mini *
+   [ ] FFChronos3Small *
+   [ ] FFChronos3Base *
+   [ ] FFChronos3Large *
    [ ] FFTimesFM_2_5_200m
    [ ] FFTimesFM_3_0 *          (non-commercial license)
    [ ] FFTiRex2 *
@@ -149,7 +154,7 @@ Store the selected models and determine which model classes are needed:
 - **Global ML** (CPU single-node): any `MLForecast*` model selected → routes to `{use_case}_ml_cluster`, NOT the local CPU cluster
 - **Global DL** (GPU): any `NeuralForecast*` model selected
 - **Foundation** (GPU): any `Chronos*` or `TimesFM*` model selected (names without the `FF` prefix)
-- **Foundationforecast** (GPU): any `FF*` model selected. Check the prefix first: `FFChronos2` and `FFTimesFM_3_0` are foundationforecast models, not foundation models.
+- **Foundationforecast** (GPU): any `FF*` model selected. Check the prefix first: `FFChronos2` and `FFTimesFM_3_0` are foundationforecast models, not foundation models. Chronos-3 exists only as `FFChronos3*`: route a request for "Chronos-3" or "Chronos3Base" to foundationforecast.
 
 ### Step 2a: Confirm non-forecastable models (if `separate_job` strategy)
 

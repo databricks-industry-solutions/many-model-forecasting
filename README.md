@@ -14,6 +14,7 @@ Get started now!
 
 Use a cluster with [Databricks Runtime 18 for ML](https://docs.databricks.com/aws/en/release-notes/runtime/18ml) or later for all model classes (local, global, and foundation).
 
+- Dec 2026: Added support for all five **Chronos-3** models (Tiny to Large) via [foundationforecast](https://github.com/TimeCopilot/foundationforecast). See the [example notebooks](examples/foundationforecast/). ([Isidora Stojanac](https://github.com/isidora-stojanac-db))
 - Dec 2026: Added **calibrated prediction intervals** (`calibrate_intervals`) for every model, including those without native intervals. See [Calibrated intervals](#calibrated-intervals). [MMF Agent](https://github.com/databricks-industry-solutions/many-model-forecasting/tree/main/skills/) supports it too. ([lbruand-db](https://github.com/lbruand-db))
 - Nov 2026: Added **prediction intervals** (`prediction_intervals={"enabled": True}`) for the models that support them natively: statsforecast, Chronos, TimesFM, Moirai, SKTimeProphet and the FoundationForecast models. See [Prediction Intervals](#prediction-intervals) and try the [notebook](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/prediction_intervals/prediction_intervals.ipynb). [MMF Agent](https://github.com/databricks-industry-solutions/many-model-forecasting/tree/main/skills/) supports them too, and reports their coverage. ([lbruand-db](https://github.com/lbruand-db))
 - Oct 2026: Added 19 foundation models through [foundationforecast](https://github.com/TimeCopilot/foundationforecast) (`FF*` models): Chronos-2, TimesFM 2.5 and 3.0, TiRex 2, Toto and Toto 2, FlowState, PatchTST-FM, Tafsut, T0 and Timestral. They run on a single-GPU classic cluster or on serverless GPU (AI v6). Try the [daily](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_daily.ipynb), [weekly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_weekly.ipynb) and [monthly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_monthly.ipynb) notebooks, and see [FoundationForecast models](#foundationforecast-models) for licenses and limitations. [MMF Agent](https://github.com/databricks-industry-solutions/many-model-forecasting/tree/main/skills/) supports them too, and now recommends serverless GPU for all GPU model classes.
@@ -54,7 +55,7 @@ pip install "mmf_sa[foundationforecast] @ git+https://github.com/databricks-indu
 
 The `--extra-index-url` installs PyTorch's CUDA 12.8 build, which works with NVIDIA drivers that support CUDA 12.8 or newer. Without it, pip installs the PyPI build, which needs a CUDA 13 driver (580 or newer) and fails on older drivers with "The NVIDIA driver on your system is too old". [requirements-foundationforecast.txt](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/requirements-foundationforecast.txt) already includes the index.
 
-Install `foundation` and `foundationforecast` in separate environments. They pin different forks of the Chronos and TimesFM libraries; installing both works, but it isn't a supported setup.
+Install `foundation` and `foundationforecast` in separate environments. They pin different versions of `chronos-forecasting` (2.2.2 and 3.0.0) and different builds of TimesFM, so the second install replaces the first one's Chronos library.
 
 To pin to a specific version, you can use a commit hash or a tag:
 
@@ -324,12 +325,17 @@ We encourage you to read through [examples/daily/foundation_daily.ipynb](https:/
 
 #### FoundationForecast models
 
-MMF also runs 19 foundation models through [foundationforecast](https://github.com/TimeCopilot/foundationforecast) 0.1.15. Their names start with `FF`:
+MMF also runs 24 foundation models through [foundationforecast](https://github.com/TimeCopilot/foundationforecast) 0.1.26. Their names start with `FF`:
 
 ```python
 active_models = [
     "FFChronos2",
     "FFChronos2Small",
+    "FFChronos3Tiny",
+    "FFChronos3Mini",
+    "FFChronos3Small",
+    "FFChronos3Base",
+    "FFChronos3Large",
     "FFTimesFM_2_5_200m",
     "FFTimesFM_3_0",
     "FFTiRex2",
@@ -352,7 +358,7 @@ active_models = [
 
 Install [requirements-foundationforecast.txt](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/requirements-foundationforecast.txt) or the `foundationforecast` extra instead of `requirements-foundation.txt`, then call `run_forecast` exactly as for the other foundation models. Use a single-node A10G cluster on [DBR 18 for ML](https://docs.databricks.com/aws/en/release-notes/runtime/18ml), or serverless GPU (A10, AI v6 environment) with `serverless=True`. Inference runs on one GPU on the driver, so extra GPUs or worker nodes are not used.
 
-`FFChronos2`, `FFChronos2Small`, `FFTimesFM_3_0`, `FFTiRex2`, `FFT0Beta`, `FFT0Gamma` and the `FFTimestral_*` models use known-future covariates (`dynamic_future_numerical`, `dynamic_future_categorical`), which need values for the whole forecast horizon in `scoring_data`. They ignore `static_features` and `dynamic_historical_*`, and the other `FF` models ignore all covariates, each with a warning. Monthly data must use month-end timestamps. `FFTimesFM_3_0` and `FFPatchTSTFM_R1` have non-commercial licenses, and the `FFTimestral_*` checkpoints use Mistral's Modified MIT license, which requires a commercial license from Mistral for companies above USD 20M monthly revenue. See [mmf_sa/models/README.md](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/mmf_sa/models/README.md#foundationforecast) for the full model list, licenses and hyperparameters, and the runnable examples, which forecast M5 (Walmart) sales with price, SNAP and event covariates and compare each covariate model with and without them, for [daily](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_daily.ipynb), [weekly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_weekly.ipynb) and [monthly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_monthly.ipynb) data.
+`FFChronos2`, `FFChronos2Small`, the `FFChronos3*` models, `FFTimesFM_3_0`, `FFTiRex2`, `FFT0Beta`, `FFT0Gamma` and the `FFTimestral_*` models use known-future covariates (`dynamic_future_numerical`, `dynamic_future_categorical`), which need values for the whole forecast horizon in `scoring_data`. They ignore `static_features` and `dynamic_historical_*`, and the other `FF` models ignore all covariates, each with a warning. Monthly data must use month-end timestamps. `FFTimesFM_3_0` and `FFPatchTSTFM_R1` have non-commercial licenses, and the `FFTimestral_*` checkpoints use Mistral's Modified MIT license, which requires a commercial license from Mistral for companies above USD 20M monthly revenue. See [mmf_sa/models/README.md](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/mmf_sa/models/README.md#foundationforecast) for the full model list, licenses and hyperparameters, and the runnable examples, which forecast M5 (Walmart) sales with price, SNAP and event covariates and compare each covariate model with and without them, for [daily](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_daily.ipynb), [weekly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_weekly.ipynb) and [monthly](https://github.com/databricks-industry-solutions/many-model-forecasting/blob/main/examples/foundationforecast/foundationforecast_monthly.ipynb) data.
 
 ## Prediction Intervals
 
