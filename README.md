@@ -508,7 +508,7 @@ The output table has columns: `unique_id`, `ds`, `y_base` (original forecast), `
 
 ## Authors
 
-[ryuta.yoshimatsu@databricks.com](mailto:ryuta.yoshimatsu@databricks.com), [puneet.jain@databricks.com](mailto:puneet.jain@databricks.com), [lucas.bruand@databricks.com](mailto:lucas.bruand@databricks.com), [lourdes.martinez@databricks.com, rohan.parikh@databricks.com](mailto:lourdes.martinez@databricks.com), [isidora.stojanac@databricks.com](mailto:isidora.stojanac@databricks.com), [gidion.bijl@databricks.com](mailto:gidion.bijl@databricks.com)
+[ryuta.yoshimatsu@databricks.com](mailto:ryuta.yoshimatsu@databricks.com), [lucas.bruand@databricks.com](mailto:lucas.bruand@databricks.com), [lourdes.martinez@databricks.com, rohan.parikh@databricks.com](mailto:lourdes.martinez@databricks.com), [isidora.stojanac@databricks.com](mailto:isidora.stojanac@databricks.com), [gidion.bijl@databricks.com](mailto:gidion.bijl@databricks.com)
 
 ## Project support
 
