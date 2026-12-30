@@ -371,8 +371,8 @@ class Forecaster:
                 .applyInPandas(evaluate_one_local_model_fn, schema=output_schema)
             )
         
-            # Write evaluation result to a delta table
-            if self.conf.get("evaluation_output", None) is not None:
+            evaluation_output = self.conf.get("evaluation_output")
+            if evaluation_output is not None:
                 self.evaluation_writer(
                     res_sdf.withColumn(self.conf["group_id"], col(self.conf["group_id"]).cast(StringType()))
                     .withColumn("run_id", lit(self.run_id))
@@ -380,7 +380,16 @@ class Forecaster:
                     .withColumn("model", lit(model_conf["name"]))
                     .withColumn("use_case", lit(self.conf["use_case_name"]))
                     .withColumn("model_uri", lit(""))
-                ).saveAsTable(self.conf.get("evaluation_output"))
+                ).saveAsTable(evaluation_output)
+
+                # A second action on res_sdf would repeat every fit. Read only this
+                # append: a new Forecaster can reuse a run_id but has its own run_date.
+                res_sdf = self.spark.table(evaluation_output).where(
+                    (col("run_id") == self.run_id)
+                    & (col("run_date") == lit(self.run_date))
+                    & (col("model") == model_conf["name"])
+                    & col("use_case").eqNullSafe(self.conf["use_case_name"])
+                ).select("metric_name", "metric_value")
 
             # Compute aggregated metrics
             res_df = (
