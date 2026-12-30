@@ -1174,7 +1174,7 @@ If the user requests **serverless compute** for local models, omit `job_clusters
   }],
   "environments": [{
     "environment_key": "Default",
-    "spec": {"client": "1"}
+    "spec": {"client": "6"}
   }]
 }
 ```

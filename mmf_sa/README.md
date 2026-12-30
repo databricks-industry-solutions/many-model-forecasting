@@ -93,6 +93,8 @@ def evaluate_score(self, evaluate: bool = True, score: bool = True) -> str:
 
 The `DataQualityChecks` class (`mmf_sa/data_quality_checks.py`) provides comprehensive data validation. Checks consistes of mandatory and optional ones. See `mmf_sa/data_quality_checks.py` for details.
 
+On Spark 4.0+ (DBR 17+, serverless environment 4+), `Forecaster` uses `ArrowDataQualityChecks` (`mmf_sa/data_quality_checks_arrow.py`) instead. It runs the same checks, with the same thresholds and removal reasons, but distributed per series with `groupBy(...).applyInArrow`, so the data is never collected to the driver. On Spark 3.5 the pandas `DataQualityChecks` is used.
+
 #### Key Features:
 1. **External Regressor Validation**: Validates that resampling is disabled when external regressors are provided (mandatory)
 2. **Training Period Validation**: Ensures that backtest_length contains at least one prediction_length (mandatory)

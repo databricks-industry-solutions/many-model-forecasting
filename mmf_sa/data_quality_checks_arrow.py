@@ -45,7 +45,9 @@ def _fill_zero(arr: pa.Array) -> pa.Array:
         zero = pa.scalar(0, typ)
         return pc.fill_null(pc.if_else(pc.is_nan(arr), zero, arr), zero)
     if pa.types.is_integer(typ) or pa.types.is_decimal(typ):
-        return pc.fill_null(arr, pc.cast(pa.scalar(0), typ))
+        # pa.scalar(0, typ), not pc.cast: casting an int64 zero to a decimal
+        # needs precision >= 21, so it fails for e.g. DECIMAL(10, 2)
+        return pc.fill_null(arr, pa.scalar(0, typ))
     if pa.types.is_boolean(typ):
         return pc.fill_null(arr, False)
     return arr
@@ -111,27 +113,49 @@ class _GroupChecker:
         return _to_utc(self._check(table))
 
     def _check(self, table: pa.Table) -> pa.Table:
+        # As in pandas, an exception in a check removes the group as
+        # "error in <check> check" instead of failing the job.
         dates = self._local_dates(table)
-        reason = self._null_regressors(table) or self._short_training(table, dates)
+        try:
+            reason = self._null_regressors(table)
+        except Exception as err:
+            return self._error(table, "external_regressor_nulls", err)
         if reason:
             return self._fail(table, reason)
 
-        hourly = self.freq == SupportedFrequencies.HOURLY.value
-        norm = dates if hourly else pc.floor_temporal(dates, unit="day")
-        if pc.count_distinct(norm).as_py() < table.num_rows:
-            # pandas reindex raises on duplicate labels -> caught as an error
-            return self._fail(table, "error in missing_entries check")
-
-        grid = self._date_grid(pc.min(norm).as_py(), norm.type)
-        reason = self._missing(len(grid), table.num_rows)
+        try:
+            reason = self._short_training(table, dates)
+        except Exception as err:
+            return self._error(table, "training_period_length", err)
         if reason:
             return self._fail(table, reason)
 
-        resampled = self._resample(table, norm, grid)
+        try:
+            hourly = self.freq == SupportedFrequencies.HOURLY.value
+            norm = dates if hourly else pc.floor_temporal(dates, unit="day")
+            # pandas reindex drops a row with a null date, but raises on duplicate
+            # labels, and two null dates (NaT) count as duplicates
+            if pc.count_distinct(norm, mode="all").as_py() < table.num_rows:
+                return self._fail(table, "error in missing_entries check")
+
+            grid = self._date_grid(pc.min(norm).as_py(), norm.type)
+            # Compared with all rows, null dates included, as pandas does
+            reason = self._missing(len(grid), table.num_rows)
+            if reason:
+                return self._fail(table, reason)
+            resampled = self._resample(table, norm, grid)
+        except Exception as err:
+            return self._error(table, "missing_entries", err)
+
+        # Outside a try, as in pandas
         reason = self._negative(resampled)
         if reason:
             return self._fail(table, reason)
         return resampled.append_column(_REASON, pa.nulls(len(grid), pa.string()))
+
+    def _error(self, table: pa.Table, check: str, err: Exception) -> pa.Table:
+        _logger.error(f"Error in {check} check for group {table[self.group_col][0]}: {err}")
+        return self._fail(table, f"error in {check} check")
 
     @staticmethod
     def _fail(table: pa.Table, reason: str) -> pa.Table:
