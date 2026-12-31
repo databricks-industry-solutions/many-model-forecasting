@@ -113,7 +113,6 @@ class _GroupChecker:
         return _to_utc(self._check(table))
 
     def _check(self, table: pa.Table) -> pa.Table:
-
         # As in pandas, an exception in a check removes the group as
         # "error in <check> check" instead of failing the job.
         dates = self._local_dates(table)
@@ -253,7 +252,20 @@ class ArrowDataQualityChecks(DataQualityChecks):
       2. Training period length
       3. Missing entries (resampled to the full date grid and filled with 0)
       4. Negative entries ratio (on the resampled data)
+
+    run() caches the per-group results, so the checks run once even though
+    callers read clean_df several times (logging, then every model's evaluate
+    and score). Call unpersist() once clean_df is no longer needed; using
+    clean_df after that raises on serverless.
     """
+
+    _cached: Optional[pyspark.sql.DataFrame] = None
+
+    def unpersist(self) -> None:
+        """Release the results cached by run(); clean_df must not be used afterwards."""
+        if self._cached is not None:
+            self._cached.unpersist()
+            self._cached = None
 
     def _convert_to_pandas(self, df: pyspark.sql.DataFrame) -> pyspark.sql.DataFrame:
         """Keep the Spark DataFrame: the checks run distributed, not on the driver."""
@@ -274,6 +286,7 @@ class ArrowDataQualityChecks(DataQualityChecks):
                 - clean_df: Spark DataFrame with time series that passed all checks
                 - removed_groups: sorted list of group IDs that were removed
         """
+        self.unpersist()  # results of a previous run
         group_col, date_col = self.conf["group_id"], self.conf["date_col"]
         if verbose:
             _logger.info("Starting data quality checks...")
@@ -333,7 +346,8 @@ class ArrowDataQualityChecks(DataQualityChecks):
         )
         # A lambda, not the checker itself or functools.partial: Spark 4.1's
         # applyInArrow fails inferring the UDF type from their signatures.
-        out = df.groupBy(group_col).applyInArrow(lambda table: checker(table), schema)
+        # Cached: read below for the reasons and again by every consumer of clean_df.
+        out = self._cached = df.groupBy(group_col).applyInArrow(lambda table: checker(table), schema).cache()
 
         # One (group, reason) row per group; reason is null for groups that passed
         reasons = {
@@ -351,6 +365,7 @@ class ArrowDataQualityChecks(DataQualityChecks):
 
         final_groups = set(reasons) - set(removed)
         if not final_groups:
+            self.unpersist()
             self._raise_empty()
 
         clean_df = out.filter(F.col(_REASON).isNull()).drop(_REASON)
