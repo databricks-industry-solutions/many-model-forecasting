@@ -105,6 +105,7 @@ The expected layout, where `{user}` is your Databricks user folder name (typical
             ├── mmf_gpu_run_notebook_template.ipynb
             ├── mmf_gpu_orchestrator_notebook_template.ipynb
             ├── mmf_gpu_serverless_notebook_template.ipynb
+            ├── mmf_calibration_notebook_template.ipynb
             ├── serverless_gpu_ai_v6_environment.yml
             ├── mmf_profiling_notebook_template.ipynb
             ├── mmf_prep_notebook_template.ipynb
@@ -196,6 +197,7 @@ your-project/
     ├── mmf_gpu_run_notebook_template.ipynb
     ├── mmf_gpu_orchestrator_notebook_template.ipynb
     ├── mmf_gpu_serverless_notebook_template.ipynb
+    ├── mmf_calibration_notebook_template.ipynb
     ├── serverless_gpu_ai_v6_environment.yml
     ├── mmf_profiling_notebook_template.ipynb
     ├── mmf_prep_notebook_template.ipynb
@@ -231,13 +233,13 @@ Each section below shows a detailed recording of a single skill, with commentary
 
 #### 1. `/prep-and-clean-data`
 
-Discovers the source table, maps columns, and walks the user through imputation and anomaly handling. Produces `{use_case}_train_data`.
+Discovers the source table, maps columns, records the kind of target (volume, rate, price or other), and walks the user through imputation and anomaly handling. Produces `{use_case}_train_data`.
 
 https://github.com/user-attachments/assets/7d31cc20-c91f-489e-a820-1f8ae254dd80
 
 #### 2. `/profile-and-classify-series` *(optional)*
 
-Computes statistical properties (ADF, STL, spectral entropy, SNR), classifies series by forecastability, recommends models, and asks how to handle non-forecastable series. Produces `{use_case}_series_profile` and `{use_case}_pipeline_config`.
+Computes statistical properties (ADF, STL, spectral entropy, SNR, Syntetos-Boylan class), classifies series by forecastability, recommends models, checks the target against its kind (negative values, values in [0, 1]), and asks how to handle non-forecastable series. Produces `{use_case}_series_profile` and `{use_case}_pipeline_config`.
 
 https://github.com/user-attachments/assets/9a9d9e09-68fa-4fda-a2b8-545752ae9a83
 
@@ -249,7 +251,7 @@ https://github.com/user-attachments/assets/9586f2a5-abfb-4f00-b255-dd177a2b87eb
 
 #### 4. `/execute-mmf-forecast`
 
-Generates the orchestrator and per-model run notebooks, then submits one Databricks job per model class (plus any non-forecastable jobs) and runs them in parallel. Produces `{use_case}_evaluation` and `{use_case}_scoring`.
+Generates the orchestrator and per-model run notebooks, then submits one Databricks job per model class (plus any non-forecastable jobs) and runs them in parallel. Produces `{use_case}_evaluation` and `{use_case}_scoring`. With calibrated prediction intervals, a CPU calibration job runs after them; it pools series by ABC x XYZ class only for volumes, from the kind of target and the share of intermittent series.
 
 https://github.com/user-attachments/assets/d7dd8ee6-8f2e-402b-9548-c386a663df0e
 

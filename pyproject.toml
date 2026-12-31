@@ -58,7 +58,7 @@ tests = [
     "pyyaml",
     "pytest",
     "pytest-cov",
-    "pyspark==3.5.8",
+    "pyspark==4.1.1",
     "PyArrow>=1.0.0",
     "sqlalchemy",
     "alembic",

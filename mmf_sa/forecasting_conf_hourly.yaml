@@ -105,6 +105,14 @@ models:
       season_length: 24
       decomposition_type: "multiplicative"
 
+  StatsForecastAutoTbats:
+    model_spec:
+      season_length: 24
+
+  StatsForecastAutoMfles:
+    model_spec:
+      season_length: 24
+
   MLForecastLGBM:
     features:
       lags: [1, 24, 48, 168]
@@ -112,9 +120,11 @@ models:
       target_transforms: ["differences_1"]
       lag_transforms:
         1: ["rolling_mean_24"]
+        # 24: ["rolling_mean_24"]  # Optional: 24-hour average ending at the same hour yesterday.
 
   MLForecastAutoLGBM:
     season_length: 24
+    loss:               # HPO loss: mae | mse | rmse | mape | smape; empty = the run metric
     feature_space:
       lags:
         - [1, 24]

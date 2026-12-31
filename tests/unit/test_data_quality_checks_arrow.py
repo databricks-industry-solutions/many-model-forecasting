@@ -6,6 +6,7 @@ so most Spark tests run both and compare removed groups, removal reasons and
 output rows. The _GroupChecker helpers are also tested without Spark.
 """
 from datetime import datetime
+from decimal import Decimal
 from unittest.mock import patch
 
 import numpy as np
@@ -61,9 +62,10 @@ def to_sorted_pandas(df, columns):
     return df.toPandas()[columns].sort_values(["unique_id", "ds"]).reset_index(drop=True)
 
 
-def run_both(spark, pdf, conf):
+def run_both(spark, pdf, conf, prepare=lambda sdf: sdf):
     """Run the pandas and Arrow implementations on the same input."""
-    sdf = spark.createDataFrame(pdf)
+    sdf = prepare(spark.createDataFrame(pdf))
+
     ref = DataQualityChecks(sdf, conf, spark)
     ref_df, ref_removed = ref.run()
     columns = list(pdf.columns)
@@ -73,8 +75,8 @@ def run_both(spark, pdf, conf):
     return (ref, to_sorted_pandas(ref_df, columns), ref_removed), (arrow, to_sorted_pandas(arrow_df, columns), arrow_removed)
 
 
-def assert_same_as_pandas(spark, pdf, conf):
-    (ref, ref_rows, ref_removed), (arrow, arrow_rows, arrow_removed) = run_both(spark, pdf, conf)
+def assert_same_as_pandas(spark, pdf, conf, prepare=lambda sdf: sdf):
+    (ref, ref_rows, ref_removed), (arrow, arrow_rows, arrow_removed) = run_both(spark, pdf, conf, prepare)
     assert arrow_removed == ref_removed
     assert arrow.metrics.removal_reasons == ref.metrics.removal_reasons
     assert arrow.metrics.total_groups == ref.metrics.total_groups
@@ -121,6 +123,10 @@ class TestGroupCheckerHelpers:
     def test_fill_zero_matches_pandas_fillna(self):
         assert _fill_zero(pa.array([1.5, float("nan"), None])).to_pylist() == [1.5, 0.0, 0.0]
         assert _fill_zero(pa.array([1, None, 3])).to_pylist() == [1, 0, 3]
+        assert _fill_zero(pa.array([1, None], pa.int32())).to_pylist() == [1, 0]
+        decimals = _fill_zero(pa.array([Decimal("1.50"), None], pa.decimal128(10, 2)))
+        assert decimals.type == pa.decimal128(10, 2)
+        assert decimals.to_pylist() == [Decimal("1.50"), Decimal("0.00")]
         assert _fill_zero(pa.array([True, None])).to_pylist() == [True, False]
         assert _fill_zero(pa.array(["a", None])).to_pylist() == ["a", None]  # non-numeric untouched
 
@@ -142,6 +148,19 @@ class TestGroupCheckerHelpers:
         out = make_checker()(table)
         assert out.num_rows == 1
         assert out["__dq_reason"].to_pylist() == ["insufficient training data"]
+
+    def test_group_checker_turns_check_error_into_removal_reason(self):
+        table = pa.table(
+            {
+                "unique_id": ["B"] * 20,
+                "ds": pa.array(pd.date_range(end=END, periods=20).to_pydatetime(), pa.timestamp("us")),
+                "y": np.arange(1.0, 21),
+            }
+        )
+        checker = make_checker()
+        with patch.object(_GroupChecker, "_short_training", side_effect=RuntimeError("boom")):
+            out = checker(table)
+        assert out["__dq_reason"].to_pylist() == ["error in training_period_length check"]
 
     def test_group_checker_resamples_passing_group(self):
         days = [d for d in range(1, 21) if d != 10]  # 2024-01-10 missing
@@ -216,6 +235,30 @@ class TestArrowDataQualityChecks:
         assert removed == ["B"]
         assert arrow.metrics.removal_reasons == {reason: 1}
         assert set(rows["unique_id"]) == {"A"}
+
+    @pytest.mark.parametrize("resample", [False, True])
+    def test_decimal_target(self, spark_session, resample):
+        pdf = pd.concat([make_series("A"), with_gaps(make_series("B"), 2) if resample else make_series("B")])
+        prepare = lambda sdf: sdf.withColumn("y", sdf["y"].cast("decimal(10,2)"))
+        _, rows, removed = assert_same_as_pandas(spark_session, pdf, make_conf(resample=resample), prepare)
+        assert removed == []
+        assert len(rows) == 40
+
+    def test_one_null_date_keeps_series(self, spark_session):
+        bad = make_series("B")
+        bad.loc[bad.index[7], "ds"] = pd.NaT
+        pdf = pd.concat([make_series("A"), bad])
+        _, rows, removed = assert_same_as_pandas(spark_session, pdf, make_conf())
+        assert removed == []
+        assert set(rows["unique_id"]) == {"A", "B"}
+
+    def test_two_null_dates_remove_series(self, spark_session):
+        bad = make_series("B")
+        bad.loc[bad.index[7:9], "ds"] = pd.NaT
+        pdf = pd.concat([make_series("A"), bad])
+        arrow, _, removed = assert_same_as_pandas(spark_session, pdf, make_conf())
+        assert removed == ["B"]
+        assert arrow.metrics.removal_reasons == {"error in missing_entries check": 1}
 
     def test_nan_target_is_not_positive(self, spark_session):
         bad = make_series("B", periods=8).assign(y=lambda d: np.where(d.index < 6, np.nan, d.y))

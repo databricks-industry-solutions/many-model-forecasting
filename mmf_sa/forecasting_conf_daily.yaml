@@ -105,6 +105,14 @@ models:
       season_length: 7
       decomposition_type: "multiplicative"
 
+  StatsForecastAutoTbats:
+    model_spec:
+      season_length: 7
+
+  StatsForecastAutoMfles:
+    model_spec:
+      season_length: 7
+
   MLForecastLGBM:
     features:
       lags: [1, 7, 14, 28]
@@ -116,6 +124,7 @@ models:
 
   MLForecastAutoLGBM:
     season_length: 7
+    loss:               # HPO loss: mae | mse | rmse | mape | smape; empty = the run metric
     feature_space:
       lags:
         - [1, 7]

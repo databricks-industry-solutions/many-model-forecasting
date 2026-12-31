@@ -35,8 +35,12 @@ class NeuralFcForecaster(ForecastingRegressor):
         self.params = params
         self.model = None
 
-    def register(self, model, registered_model_name: str, input_example, name: str = "model", tags: dict = None):
-        """Log the model to the active MLflow run; registered to UC when registered_model_name is set."""
+    def register(self, model, registered_model_name: str, input_example, name: str = "model", tags: dict = None,
+                 log_params: bool = True):
+        """
+        Log the model to the active MLflow run; registered to UC when registered_model_name is set. log_params=False
+        skips logging the model's params to the run, e.g. for a second model of the same run (the backtest model).
+        """
         pipeline = NeuralForecastModel(model)
         # Prepare model signature for model registry
         input_schema = infer_signature(model_input=input_example).inputs
@@ -58,7 +62,8 @@ class NeuralFcForecaster(ForecastingRegressor):
             pip_requirements=MODEL_PIP_REQUIREMENTS["neuralforecast"],
             tags=tags,
         )
-        mlflow.log_params(model.get_params())
+        if log_params:
+            mlflow.log_params(model.get_params())
         if registered_model_name:
             print(f"Model registered: {registered_model_name}")
         return model_info

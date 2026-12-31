@@ -11,6 +11,7 @@ from omegaconf.basecontainer import BaseContainer
 from pyspark.sql import SparkSession, DataFrame
 from mmf_sa.Forecaster import Forecaster
 from mmf_sa.reconciliation import run_reconciliation_multilevel
+from mmf_sa.intervals.calibrator import calibrate_intervals
 
 
 def _configure_logging():
@@ -59,7 +60,7 @@ def run_forecast(
     run_id: str = None,
     conf: Union[str, Dict[str, Any], OmegaConf] = None,
     prediction_intervals: Dict[str, Any] = None,
-    register_models: bool = True,
+    register_models: bool = None,
 ) -> str:
 
     """
@@ -100,7 +101,7 @@ def run_forecast(
         run_id (str): A string specifying the run id. If not provided a random string is generated and assigned to each run.
         conf (Union[str, Dict[str, Any], OmegaConf]): A configuration object.
         prediction_intervals (Dict[str, Any]): Prediction-interval settings, merged over the `prediction_intervals` block of the configuration (see the "Prediction Intervals" section of the README). E.g. {"enabled": True, "levels": [80, 95]}. Default is None, which keeps the configuration as is (disabled in the shipped configurations).
-        register_models (bool): A boolean specifying whether to register the final global and foundation models in Unity Catalog under model_output. When False, the models are only logged to the MLflow experiment, model_output is not used, and scoring loads the final models from the experiment. Default is True.
+        register_models (bool): A boolean specifying whether to register the final global and foundation models in Unity Catalog under model_output. When False, the models are only logged to the MLflow experiment, model_output is not used, and scoring loads the final models from the experiment. Default is None, which keeps the configuration's value (True when the configuration does not set it).
 
     Returns:
     Dict[str, Union[int, str]]: A dictionary with an integer and a string as values.
@@ -218,4 +219,4 @@ def run_forecast(
     return run_id
 
 
-__all__ = ["run_forecast", "run_reconciliation_multilevel", "Forecaster"]
+__all__ = ["run_forecast", "calibrate_intervals", "run_reconciliation_multilevel", "Forecaster"]

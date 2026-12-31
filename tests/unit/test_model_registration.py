@@ -90,6 +90,30 @@ def test_registered_model_name():
     assert _forecaster(False).registered_model_name(conf) is None
 
 
+class _CapturingForecaster:
+    captured = None
+
+    def __init__(self, conf, data_conf, spark, run_id):
+        type(self).captured = conf
+
+    def evaluate_score(self, evaluate, score):
+        return "run"
+
+
+@pytest.mark.parametrize("conf,kwargs,expected", [
+    (None, {}, True),                                                    # neither: Forecaster's default
+    ({"register_models": False}, {}, False),                             # the conf's value is kept
+    ({"register_models": False}, {"register_models": True}, True),       # the argument overrides it
+    (None, {"register_models": False}, False),
+])
+def test_run_forecast_register_models_keeps_the_conf_value(monkeypatch, conf, kwargs, expected):
+    import mmf_sa
+    monkeypatch.setattr(mmf_sa, "Forecaster", _CapturingForecaster)
+    mmf_sa.run_forecast(spark=None, train_data="catalog.schema.train", group_id="uid", date_col="ds", target="y",
+                        freq="D", prediction_length=7, backtest_length=14, stride=7, conf=conf, **kwargs)
+    assert bool(_CapturingForecaster.captured.get("register_models", True)) is expected
+
+
 @pytest.mark.parametrize("register_models,registered_name", [(True, "cat.sch.M_uc"), (False, None)])
 def test_global_evaluation_logs_final_and_backtest_models(monkeypatch, no_tracking, register_models, registered_name):
     f = _forecaster(register_models)
@@ -105,6 +129,8 @@ def test_global_evaluation_logs_final_and_backtest_models(monkeypatch, no_tracki
     assert backtest.register_kwargs["registered_model_name"] is None
     assert backtest.register_kwargs["name"] == "backtest_model"
     assert backtest.register_kwargs["tags"]["mmf_model_role"] == "backtest"
+    # The run's params are logged once, with the final model.
+    assert final.register_kwargs.get("log_params", True) is True and backtest.register_kwargs["log_params"] is False
     assert no_tracking["logged_model_tags"] == [
         ("m-final", {"mmf_backtest_model_id": "m-backtest"}), ("m-backtest", {"mmf_final_model_id": "m-final"})]
     [bt] = backtests
@@ -128,7 +154,8 @@ def test_foundation_evaluation_uses_the_logged_model_uri(
     assert ("input_example" in model.register_kwargs) == (framework == "FoundationForecast")
     [bt] = backtests
     assert bt["model_uri"] == "models:/m-fm" and bt["model_id"] == "m-fm"
-    assert no_tracking["metrics"] == [("smape", "m-fm")]
+    # The backtest (stubbed here) logs the metrics to the logged model, with write=True; nothing logs them again.
+    assert bt["write"] is True and no_tracking["metrics"] == []
     assert f.logged_model_uris == {"M": "models:/m-fm"}
 
 
