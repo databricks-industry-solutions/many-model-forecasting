@@ -376,6 +376,35 @@ class TestArrowDataQualityChecks:
 # ---------------------------------------------------------------------- #
 # Configuration checks inherited from DataQualityChecks
 # ---------------------------------------------------------------------- #
+class TestArrowCaching:
+    def test_run_caches_until_unpersist(self, spark_session):
+        pdf = pd.concat([make_series("A"), make_series("B", periods=6)])
+        checker = ArrowDataQualityChecks(spark_session.createDataFrame(pdf), make_conf(), spark_session)
+        clean_df, removed = checker.run()
+        cached = checker._cached
+        assert cached is not None and cached.is_cached
+        assert removed == ["B"]
+        assert clean_df.count() == 20
+        checker.unpersist()
+        assert not cached.is_cached and checker._cached is None
+
+    def test_same_results_when_cache_is_unsupported(self, spark_session, monkeypatch):
+        """Serverless before environment 5 rejects cache(): the output stays lazy."""
+        def reject(self, *args, **kwargs):
+            raise RuntimeError(
+                "[NOT_SUPPORTED_WITH_SERVERLESS] PERSIST TABLE is not supported on serverless compute"
+            )
+
+        pdf = pd.concat([make_series("A"), with_gaps(make_series("B"), 2), make_series("C", periods=6)])
+        sdf = spark_session.createDataFrame(pdf)  # created before cache is patched
+        monkeypatch.setattr(type(sdf), "cache", reject)
+        arrow, rows, removed = assert_same_as_pandas(spark_session, pdf, make_conf(resample=True))
+        assert arrow._cached is None
+        assert removed == ["C"]
+        assert len(rows) == 40
+        arrow.unpersist()  # nothing cached: a no-op
+
+
 class TestArrowInheritedConfigChecks:
     def test_missing_required_params_raises(self, spark_session):
         sdf = spark_session.createDataFrame(make_series("A"))

@@ -255,8 +255,9 @@ class ArrowDataQualityChecks(DataQualityChecks):
 
     run() caches the per-group results, so the checks run once even though
     callers read clean_df several times (logging, then every model's evaluate
-    and score). Call unpersist() once clean_df is no longer needed; using
-    clean_df after that raises on serverless.
+    and score). Where caching is not supported (serverless before environment
+    version 5), clean_df stays lazy. Call unpersist() once clean_df is no longer
+    needed; using clean_df after that raises on serverless.
     """
 
     _cached: Optional[pyspark.sql.DataFrame] = None
@@ -346,8 +347,14 @@ class ArrowDataQualityChecks(DataQualityChecks):
         )
         # A lambda, not the checker itself or functools.partial: Spark 4.1's
         # applyInArrow fails inferring the UDF type from their signatures.
+        out = df.groupBy(group_col).applyInArrow(lambda table: checker(table), schema)
         # Cached: read below for the reasons and again by every consumer of clean_df.
-        out = self._cached = df.groupBy(group_col).applyInArrow(lambda table: checker(table), schema).cache()
+        # Serverless before environment version 5 rejects it ([NOT_SUPPORTED_WITH_SERVERLESS]
+        # PERSIST TABLE); there out stays lazy, with the same results, recomputed by each action.
+        try:
+            out = self._cached = out.cache()
+        except Exception as err:
+            _logger.debug(f"Not caching the data quality output ({type(err).__name__}: {err})")
 
         # One (group, reason) row per group; reason is null for groups that passed
         reasons = {
