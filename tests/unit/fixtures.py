@@ -16,8 +16,12 @@ import pytest
 def temp_dir(tmp_path) -> Path:
     path = tmp_path.joinpath("test_root")
     path.mkdir(parents=True)
+    cwd = os.getcwd()
     os.chdir(str(path))
     yield path
+    # Back to the previous directory before deleting this one: later tests would otherwise run in a deleted
+    # directory, and anything that reads it (PyTorch Lightning does on import) fails with FileNotFoundError.
+    os.chdir(cwd)
     shutil.rmtree(path)
 
 
