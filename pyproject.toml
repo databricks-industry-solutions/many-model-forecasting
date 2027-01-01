@@ -59,7 +59,7 @@ tests = [
     "pytest",
     "pytest-cov",
     "pyspark==4.1.1",
-    "PyArrow>=1.0.0",
+    "PyArrow>=15.0.0",
     "sqlalchemy",
     "alembic",
     "hyperopt",

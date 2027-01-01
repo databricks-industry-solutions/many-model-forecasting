@@ -11,7 +11,6 @@ import pandas as pd
 import numpy as np
 import cloudpickle
 import mlflow
-import pyspark
 from mlflow.tracking import MlflowClient
 from omegaconf import OmegaConf
 from omegaconf.basecontainer import BaseContainer
@@ -32,7 +31,6 @@ from pyspark.sql.functions import lit, col, posexplode, to_date, countDistinct
 from mmf_sa.models.abstract_model import ForecastingRegressor, collect_sorted, warn_once
 from mmf_sa.models import ModelRegistry
 from mmf_sa.data_quality_checks import DataQualityChecks
-from mmf_sa.data_quality_checks_arrow import ArrowDataQualityChecks
 from mmf_sa.intervals.config import interval_levels, requested_quantiles, resolve_prediction_intervals_conf
 from mmf_sa.intervals.quantiles import quantile_columns, quantile_maps
 from mmf_sa.intervals.scoring import QUANTILE_MAP_TYPE, QUANTILES_FIELD, add_interval_columns
@@ -50,12 +48,6 @@ from mmf_sa.exceptions import (
 _logger = logging.getLogger(__name__)
 os.environ['NIXTLA_ID_AS_COL'] = '1'
 mlflow.set_registry_uri("databricks-uc")
-
-# ArrowDataQualityChecks runs the checks distributed with applyInArrow, which needs Spark 4.0+;
-# older runtimes fall back to the pandas implementation, which runs on the driver.
-_DataQualityChecks = (
-    ArrowDataQualityChecks if int(pyspark.__version__.split(".")[0]) >= 4 else DataQualityChecks
-)
 
 
 def ensure_workspace_parent_dir(path: str) -> None:
@@ -183,6 +175,15 @@ class Forecaster:
             return not scoring.equals(train)
         return True
 
+    def _append_scoring_data(self, train_df: DataFrame, removed: list) -> DataFrame:
+        score_df = self.resolve_source("scoring_data")
+        group_col = self.conf["group_id"]
+        if self.conf.get("data_quality_check", False):
+            # Missing IDs (NULL or floating-point NaN) are not in the removed list.
+            score_df = score_df.na.drop(subset=[group_col])
+        score_df = score_df.where(~col(group_col).isin(removed))
+        return train_df.unionByName(score_df, allowMissingColumns=True)
+
     def prepare_data_for_global_model(self, mode: str = None):
         """
         Prepares data for a global model by resolving the training data source, performing data quality checks,
@@ -198,9 +199,7 @@ class Forecaster:
 
         # This block runs when preparing data for scoring
         if (mode == "scoring") and self.has_separate_scoring_data():
-            score_df = self.resolve_source("scoring_data")
-            score_df = score_df.where(~col(self.conf["group_id"]).isin(removed))
-            src_df = src_df.unionByName(score_df, allowMissingColumns=True)
+            src_df = self._append_scoring_data(src_df, removed)
 
         src_df = src_df.toPandas()
         return src_df, removed
@@ -238,11 +237,11 @@ class Forecaster:
             score (bool, optional): A boolean specifying whether to score the models. Default is True.
         Returns: run_id (str): A string specifying the run id.
         """
-        print("Run quality checks")
-        self.run_data_quality_checks(verbose=True)
-        print("Finished quality checks")
-        print("Starting evaluate_score")
         try:
+            print("Run quality checks")
+            self.run_data_quality_checks(verbose=True)
+            print("Finished quality checks")
+            print("Starting evaluate_score")
             failed_models = set()
             if evaluate:
                 failed_models = self.evaluate_models()
@@ -259,17 +258,16 @@ class Forecaster:
         reuse that result, so every model's evaluate and score reads the same (cached) checks.
         """
         if self._data_quality is None:
-            checks = _DataQualityChecks(self.resolve_source("train_data"), self.conf, self.spark)
+            checks = DataQualityChecks(self.resolve_source("train_data"), self.conf, self.spark)
             self._data_quality = (checks, checks.run(verbose=verbose))
         return self._data_quality[1]
 
     def release_data_quality_checks(self) -> None:
         """Frees the cached result of run_data_quality_checks; the next call runs the checks again."""
         if self._data_quality is not None:
-            checks = self._data_quality[0]
-            if isinstance(checks, ArrowDataQualityChecks):
-                checks.unpersist()
+            checks, _ = self._data_quality
             self._data_quality = None
+            checks.unpersist()
 
     @property
     def intervals_enabled(self) -> bool:
@@ -323,6 +321,8 @@ class Forecaster:
     def evaluate_models(self) -> set:
         """
         Trains and evaluates all models from the active models list.
+        Direct callers should call release_data_quality_checks() in a finally block
+        after evaluation and any subsequent scoring, before changing training data.
         Parameters: self (Forecaster): A Forecaster object.
         Returns: failed_models (set): A set of model names that failed evaluation.
             Only global and foundation models are tracked because they register
@@ -675,6 +675,8 @@ class Forecaster:
         Scores the models using the provided model configuration.
         Models whose evaluation failed are skipped to avoid "resource does not
         exist" errors when retrieving from the model registry.
+        Direct callers should call release_data_quality_checks() in a finally block
+        after scoring. evaluate_score() handles this automatically.
         Parameters:
             self (Forecaster): A Forecaster object.
             failed_models (set, optional): Model names that failed evaluation and
@@ -710,9 +712,7 @@ class Forecaster:
         # Check if external regressors are provided and if the framework is statsforecast.
         # External regressors are supported only with statsforecast models.
         if self.has_separate_scoring_data() and (model_conf["framework"] == "StatsForecast"):
-            score_df = self.resolve_source("scoring_data")
-            score_df = score_df.where(~col(self.conf["group_id"]).isin(removed))
-            src_df = src_df.unionByName(score_df, allowMissingColumns=True)
+            src_df = self._append_scoring_data(src_df, removed)
 
         # Specify output schema for Pandas UDF
         output_schema = StructType(
