@@ -70,20 +70,13 @@ The `evaluate_score` method is the main method of the `Forecaster` class. It run
 
 ```python
 def evaluate_score(self, evaluate: bool = True, score: bool = True) -> str:
-
-    # 1. Data Quality Checks
-    print("Run quality checks")
-    src_df = self.resolve_source("train_data")
-    clean_df, removed = DataQualityChecks(src_df, self.conf, self.spark).run(verbose=True)
-    
-    # 2. Evaluation
-    if evaluate:
-        self.evaluate_models()
-    
-    # 3. Scoring
-    if score:
-        self.score_models()
-    
+    try:
+        self.run_data_quality_checks(verbose=True)
+        failed_models = self.evaluate_models() if evaluate else set()
+        if score:
+            self.score_models(failed_models)
+    finally:
+        self.release_data_quality_checks()
     return self.run_id
 ```
 
@@ -91,16 +84,34 @@ def evaluate_score(self, evaluate: bool = True, score: bool = True) -> str:
 
 ### DataQualityChecks Class Architecture
 
-The `DataQualityChecks` class (`mmf_sa/data_quality_checks.py`) provides comprehensive data validation. Checks consistes of mandatory and optional ones. See `mmf_sa/data_quality_checks.py` for details.
+`DataQualityChecks` (`mmf_sa/data_quality_checks.py`) always validates the configuration, checks that
+`backtest_length >= prediction_length` and disallows resampling with external regressors.
 
-On Spark 4.0+ (DBR 17+, serverless environment 4+), `Forecaster` uses `ArrowDataQualityChecks` (`mmf_sa/data_quality_checks_arrow.py`) instead. It runs the same checks, with the same thresholds and removal reasons, but distributed per series with `groupBy(...).applyInArrow`, so the data is never collected to the driver. On Spark 3.5 the pandas `DataQualityChecks` is used.
+With `data_quality_check=True`, detailed checks require Spark 4.0+ with `groupBy(...).applyInArrow`.
+Use DBR 18 LTS ML, serverless Standard v6 (CPU) or AI v6 (GPU). There is no pandas fallback.
+Workers receive a self-contained function and plain settings, so they do not need to import MMF
+to check for null regressors, insufficient training history, missing dates or excessive negative values.
+The driver collects one status per series, not the training rows.
 
-#### Key Features:
-1. **External Regressor Validation**: Validates that resampling is disabled when external regressors are provided (mandatory)
-2. **Training Period Validation**: Ensures that backtest_length contains at least one prediction_length (mandatory)
-3. **Missing Data Detection**: Identifies and handles missing values (optional)
-4. **Negative Value Validation**: Detects negative target values (optional)
+Detailed checks exclude null and floating-point NaN group IDs. The Arrow output keeps
+column metadata and preserves nullability for IDs, timestamps, numeric and boolean fields
+after the date cast. Other auxiliary fields can contain nulls on new rows. On serverless
+Standard v6, Spark can report all fields as nullable when reading the cache.
 
+`run_forecast()` and `Forecaster.evaluate_score()` automatically release the Spark cache.
+If you call `evaluate_models()` or `score_models()` directly, the checked training data stays
+cached for reuse. Release it after the last call, before changing the training data or configuration:
+
+```python
+try:
+    failed_models = forecaster.evaluate_models()
+    forecaster.score_models(failed_models)
+finally:
+    forecaster.release_data_quality_checks()
+```
+
+If you call `DataQualityChecks.run()` directly, call `checks.unpersist()` after consuming
+the returned Spark DataFrame.
 
 ## Model Management System
 
